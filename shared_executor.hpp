@@ -48,16 +48,14 @@ enum class task_type : std::uint8_t { light, heavy };
 /**
  * @brief Runs tasks on a fixed pool of untangle::async::execution workers.
  *
- * \ref add_task() is the one door: it carries a callback and reports the result to it.
+ * \ref add_task() is the one door: it takes the ordered queue a task joins, and a callback it
+ * reports the result to.
  *
- * Each worker keeps its own queue. A task goes to a worker when it is submitted - the first idle
- * one, else the one given the fewest since it last drained - and waits there for that worker.
+ * An owner takes a \ref next_queue_id() and adds its tasks to that queue: they run one at a time
+ * and in order. Different queues run in parallel.
  *
- * Workers are light or heavy (\ref task_type). A typed task goes to a worker of its type; an
- * untyped one to any worker.
- *
- * An owner that needs its tasks one at a time and in order takes a \ref next_queue_id() and adds
- * them to that ordered queue. Different queues run in parallel.
+ * Workers are light or heavy (\ref task_type). A queue's task runs on a worker of its type: the
+ * first idle one, else the one given the fewest since it last drained.
  *
  * @tparam actionT - The callable the pool runs. One pool runs one signature, arguments and result.
  */
@@ -81,8 +79,8 @@ class shared_executor {
    * @brief Builds \p light_count light workers and \p heavy_count heavy ones. They do not run
    * until \ref start().
    *
-   * @param light_count - How many light workers to run. Must not be zero: an untyped or light task
-   * could never run.
+   * @param light_count - How many light workers to run. Must not be zero: a light task could never
+   * run.
    * @param heavy_count - How many heavy workers to run. May be zero: heavy tasks then run on the
    * light workers, and the pool warns once.
    * @param name - What its workers are named after, `<name>_light_<i>` and `<name>_heavy_<i>`, in
@@ -233,123 +231,6 @@ class shared_executor {
   }
 
   /**
-   * @brief Gives work that must report to a worker, which queues it.
-   *
-   * The first idle worker takes it, the warmest one; otherwise the worker given the fewest since it
-   * last drained, and the task waits behind that worker's queue - in the order it arrived there.
-   * Once the task has run, its callback is invoked with the result, on the worker's thread.
-   *
-   * @attention The last argument is the callback, which the signature cannot say: it arrives in
-   * \p args and untangle::bind_task() splits it off. A missing or unusable one is a static_assert,
-   * and so is a task that cannot be called with the arguments before it.
-   *
-   * @attention A task that throws is not notified - what it threw goes to \ref on_task_error - and
-   * a refused one does not notify either, so a caller waiting on the callback alone waits for ever.
-   *
-   * @attention An empty callback or action is refused here too, silently: the answer is the report.
-   * Only a run time check can see it, and a task that can neither run nor notify is turned away
-   * before any worker is asked.
-   *
-   * @tparam Args - The argument types to bind, of which the last is the callback.
-   * @param task - The task to run, copied into the worker's queue.
-   * @param args - What to bind, followed by the callback. Copied by the worker's queue, so a task
-   * taking a reference gets the pool's copy.
-   *
-   * @return true - accepted, and the callback will be notified once it has run.
-   * @return false - refused by a pool not started, stopped, draining or being destroyed, by a
-   * stopped worker, or because the task could never do its job. It will not run or notify.
-   */
-  template <typename... Args>
-  bool add_task(const actionT& task, Args&&... args) {
-    // The call the pool will make, which is not quite the one written at the call site: what
-    // reaches the task is the copies the worker binds, so that is the call that has to compile.
-    // Without this the mismatch surfaces deep inside bind_task()'s std::apply.
-    static_assert(invocable_with_bound<Args...>(),
-                  "executor: the task cannot be called with the arguments given to add_task() "
-                  "before its callback");
-
-    if (!running_ || task_is_empty(task, args...)) {
-      return false;
-    }
-
-    return give_to_worker(pick_worker(), task, std::forward<Args>(args)...);
-  }
-
-  /**
-   * @brief Gives work that must report to a worker as the overload above does, moving the task into
-   * the queue rather than copying it. A temporary and a lambda land here.
-   *
-   * @tparam Args - The argument types to bind, of which the last is the callback.
-   * @param task - The task to run, moved into the worker's queue.
-   * @param args - What to bind, followed by the callback, as for the overload above.
-   * @return true - accepted, and the callback will be notified once it has run.
-   * @return false - refused, for the same reasons as the overload above. It will not run or notify.
-   */
-  template <typename... Args>
-  bool add_task(actionT&& task, Args&&... args) {
-    static_assert(invocable_with_bound<Args...>(),
-                  "executor: the task cannot be called with the arguments given to add_task() "
-                  "before its callback");
-
-    if (!running_ || task_is_empty(task, args...)) {
-      return false;
-    }
-
-    return give_to_worker(pick_worker(), std::move(task), std::forward<Args>(args)...);
-  }
-
-  /**
-   * @brief Gives work that must report to a worker of \p type, as the untyped door does to any
-   * worker: the first idle one of that type, else the one of that type given the fewest.
-   *
-   * A heavy task on a pool built with no heavy workers runs on a light one, and the pool warns
-   * once, the first time, that it should be built with heavy workers.
-   *
-   * @tparam Args - The argument types to bind, of which the last is the callback.
-   * @param type - Which workers may run it.
-   * @param task - The task to run, copied into the worker's queue.
-   * @param args - What to bind, followed by the callback, as for the untyped door.
-   * @return true - accepted, and the callback will be notified once it has run.
-   * @return false - refused, as by the untyped door.
-   */
-  template <typename... Args>
-  bool add_task(task_type type, const actionT& task, Args&&... args) {
-    static_assert(invocable_with_bound<Args...>(),
-                  "executor: the task cannot be called with the arguments given to add_task() "
-                  "before its callback");
-
-    if (!running_ || task_is_empty(task, args...)) {
-      return false;
-    }
-
-    return give_to_worker(pick_worker(type), task, std::forward<Args>(args)...);
-  }
-
-  /**
-   * @brief Gives work that must report to a worker of \p type as the overload above does, moving
-   * the task into the queue rather than copying it. A temporary and a lambda land here.
-   *
-   * @tparam Args - The argument types to bind, of which the last is the callback.
-   * @param type - Which workers may run it.
-   * @param task - The task to run, moved into the worker's queue.
-   * @param args - What to bind, followed by the callback, as for the untyped door.
-   * @return true - accepted, and the callback will be notified once it has run.
-   * @return false - refused, as by the untyped door.
-   */
-  template <typename... Args>
-  bool add_task(task_type type, actionT&& task, Args&&... args) {
-    static_assert(invocable_with_bound<Args...>(),
-                  "executor: the task cannot be called with the arguments given to add_task() "
-                  "before its callback");
-
-    if (!running_ || task_is_empty(task, args...)) {
-      return false;
-    }
-
-    return give_to_worker(pick_worker(type), std::move(task), std::forward<Args>(args)...);
-  }
-
-  /**
    * @brief Hands out a new ordered queue id. Nothing is allocated: a queue exists only while it has
    * tasks, so it needs no release.
    *
@@ -363,23 +244,37 @@ class shared_executor {
    * Tasks of one queue never overlap, and run and notify in the order added, each on a worker of
    * its own type: the next starts once the previous one's callback has returned. Added means the
    * order these calls take the lock, so one thread's order is kept and two threads' are not ordered
-   * between them.
+   * between them. A task whose order does not matter takes a queue of its own.
    *
    * What a task or its callback throws goes to \ref on_task_error, and the queue moves on.
+   *
+   * @attention The last argument is the callback, which the signature cannot say: it arrives in
+   * \p args and untangle::bind_task() splits it off. A missing or unusable one is a static_assert,
+   * and so is a task that cannot be called with the arguments before it.
+   *
+   * @attention A task that throws is not notified, and a refused one does not notify either, so a
+   * caller waiting on the callback alone waits for ever. An empty callback or action is refused,
+   * silently: the answer is the report.
    *
    * @attention A long queue holds its worker until it empties or changes type, and tasks given to
    * that worker wait behind it.
    *
    * @tparam Args - The argument types to bind, of which the last is the callback.
    * @param queue_id - The queue, from \ref next_queue_id().
-   * @param type - Which workers may run it.
+   * @param type - Which workers may run it. A heavy task on a pool with no heavy workers runs on a
+   * light one, and the pool warns once.
    * @param task - The task to run, copied into the queue.
-   * @param args - What to bind, followed by the callback, as for the untyped door.
+   * @param args - What to bind, followed by the callback. Copied into the queue, so a task taking a
+   * reference gets the pool's copy.
    * @return true - accepted. It runs and notifies, unless \ref stop() drops it first, which warns.
-   * @return false - refused, as by the untyped door.
+   * @return false - refused by a pool not started, stopped, draining or being destroyed, by a
+   * stopped worker, or because the task could never do its job. It will not run or notify.
    */
   template <typename... Args>
   bool add_task(std::size_t queue_id, task_type type, const actionT& task, Args&&... args) {
+    // The call the pool will make, which is not quite the one written at the call site: what
+    // reaches the task is the copies the queue binds, so that is the call that has to compile.
+    // Without this the mismatch surfaces deep inside bind_task()'s std::apply.
     static_assert(invocable_with_bound<Args...>(),
                   "executor: the task cannot be called with the arguments given to add_task() "
                   "before its callback");
@@ -399,9 +294,9 @@ class shared_executor {
    * @param queue_id - The queue, from \ref next_queue_id().
    * @param type - Which workers may run it.
    * @param task - The task to run, moved into the queue.
-   * @param args - What to bind, followed by the callback, as for the untyped door.
+   * @param args - What to bind, followed by the callback, as for the overload above.
    * @return true - accepted, as for the overload above.
-   * @return false - refused, as by the untyped door.
+   * @return false - refused, as by the overload above.
    */
   template <typename... Args>
   bool add_task(std::size_t queue_id, task_type type, actionT&& task, Args&&... args) {
@@ -527,14 +422,6 @@ class shared_executor {
   using worker_execution = untangle::async::execution<actionT>;
 
   /**
-   * @brief Picks the worker for an untyped task, from every worker, light and heavy alike.
-   *
-   * @return The index in workers_ of the first idle worker, else of the one given the fewest tasks
-   * since it last drained.
-   */
-  std::size_t pick_worker() const { return pick_worker(0, workers_.size()); }
-
-  /**
    * @brief Picks the worker for a task of \p type, from the workers of that type only.
    *
    * A light task picks among the light workers, a heavy task among the heavy ones. A pool built
@@ -589,30 +476,6 @@ class shared_executor {
     }
 
     return best;
-  }
-
-  /**
-   * @brief Hands a task, with its arguments and callback, to worker @p index, and counts it.
-   *
-   * The worker binds it, as for any caller of execution::add_task(): the task and its arguments are
-   * forwarded once, from add_task() through here.
-   *
-   * @tparam action_t - The task's type as passed: a reference for one the caller keeps.
-   * @return true - the worker queued it. false - the worker is stopped and refused it.
-   */
-  template <typename action_t, typename... Args>
-  bool give_to_worker(std::size_t index, action_t&& task, Args&&... args) {
-    // No lock: the counts only steer pick_worker(), so a stale one costs balance, not correctness.
-    given_[index].fetch_add(1, std::memory_order_relaxed);
-
-    if (workers_[index]->add_task(std::forward<action_t>(task), std::forward<Args>(args)...)) {
-      return true;
-    }
-
-    // Only a stopped worker refuses: add_task() turned an empty task away before. Not counted, or
-    // an idle worker would look busy until it is next given work and drains.
-    forget_given(index);
-    return false;
   }
 
   //! A task waiting in an ordered queue, sealed with its arguments and callback.

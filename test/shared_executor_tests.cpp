@@ -34,6 +34,7 @@ namespace {
 
 // The pool under test, named once: executor is a template on its task type.
 using executor = untangle::shared_executor<std::function<void(void)>>;
+using untangle::task_type;
 using namespace std::chrono_literals;
 using ::testing::InSequence;
 
@@ -118,25 +119,6 @@ class gate {
 }  // namespace
 
 /**
- * @brief Every added task is invoked, once each.
- *
- * The mock outlives the pool, so the expectation is verified after the destructor has finished.
- */
-TEST(shared_executor_tests, every_submitted_task_runs_exactly_once) {
-  constexpr int task_count = 200;
-  mock_work work;
-  EXPECT_CALL(work, run()).Times(task_count);
-
-  {
-    executor pool(4);
-    pool.start();
-    for (int i = 0; i < task_count; ++i) {
-      EXPECT_TRUE(pool.add_task([&work] { work.run(); }, ignore_result));
-    }
-  }
-}
-
-/**
  * @brief The destructor does not return until the work already in flight has finished.
  *
  * The task is slow enough that a destructor which only stopped the workers would be caught.
@@ -148,6 +130,7 @@ TEST(shared_executor_tests, the_destructor_finishes_work_in_flight) {
     executor pool(2);
     pool.start();
     pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&finished] {
           std::this_thread::sleep_for(200ms);
           finished = true;
@@ -156,142 +139,6 @@ TEST(shared_executor_tests, the_destructor_finishes_work_in_flight) {
   }
 
   EXPECT_TRUE(finished.load());
-}
-
-/**
- * @brief One worker, so what comes back is the shared queue's own order.
- */
-TEST(shared_executor_tests, the_queue_preserves_submission_order) {
-  constexpr int task_count = 50;
-  mock_work work;
-
-  {
-    // InSequence is the ordering claim itself: any pair arriving the other way round fails.
-    InSequence ordered;
-    for (int i = 0; i < task_count; ++i) {
-      EXPECT_CALL(work, run_numbered(i));
-    }
-  }
-
-  {
-    executor pool(1);
-    pool.start();
-    for (int i = 0; i < task_count; ++i) {
-      pool.add_task([&work, i] { work.run_numbered(i); }, ignore_result);
-    }
-  }
-}
-
-/**
- * @brief A task added while the queue has work in it joins the back of it.
- *
- * Every worker is held at the gate, so there is no free worker to find and each task lands in the
- * queue in turn.
- */
-TEST(shared_executor_tests, tasks_queue_while_every_worker_is_busy) {
-  constexpr std::size_t worker_count = 2;
-  constexpr std::size_t queued_count = 5;
-
-  gate busy;
-  mock_work work;
-  EXPECT_CALL(work, run()).Times(queued_count);
-
-  {
-    executor pool(worker_count);
-    pool.start();
-
-    for (std::size_t i = 0; i < worker_count; ++i) {
-      pool.add_task([&busy] { busy(); }, ignore_result);
-    }
-
-    // Every worker must be at the gate first: one not yet started would be handed the task.
-    ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == static_cast<int>(worker_count); }, 5s));
-    EXPECT_EQ(pool.pending(), 0u);
-
-    for (std::size_t i = 0; i < queued_count; ++i) {
-      pool.add_task([&work] { work.run(); }, ignore_result);
-      EXPECT_EQ(pool.pending(), i + 1);
-    }
-
-    busy.open();
-  }
-}
-
-/**
- * @brief A task handed straight to a free worker, because the queue is empty.
- *
- * With nothing waiting, a task does not sit in the queue while a worker is idle.
- */
-TEST(shared_executor_tests, a_free_worker_takes_a_task_with_an_empty_queue) {
-  gate busy;
-  std::atomic_bool ran = {false};
-
-  {
-    executor pool(2);
-    pool.start();
-
-    pool.add_task([&busy] { busy(); }, ignore_result);
-    ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 5s));
-
-    pool.add_task([&ran] { ran = true; }, ignore_result);
-
-    // The second worker is free and the queue empty, so this runs with the first still held.
-    EXPECT_TRUE(wait_for([&ran] { return ran.load(); }, 5s));
-    EXPECT_EQ(pool.pending(), 0u);
-
-    busy.open();
-  }
-}
-
-/**
- * @brief Work queued behind busy workers is picked up as they free up, without being prompted.
- */
-TEST(shared_executor_tests, workers_take_the_queue_as_they_free_up) {
-  constexpr std::size_t worker_count = 2;
-  constexpr std::size_t queued_count = 20;
-
-  gate busy;
-  std::atomic_int ran = {0};
-
-  {
-    executor pool(worker_count);
-    pool.start();
-
-    for (std::size_t i = 0; i < worker_count; ++i) {
-      pool.add_task([&busy] { busy(); }, ignore_result);
-    }
-    ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == static_cast<int>(worker_count); }, 5s));
-
-    for (std::size_t i = 0; i < queued_count; ++i) {
-      pool.add_task([&ran] { ran.fetch_add(1, std::memory_order_relaxed); }, ignore_result);
-    }
-    ASSERT_EQ(pool.pending(), queued_count);
-
-    busy.open();
-
-    EXPECT_TRUE(wait_for([&ran] { return ran.load() == static_cast<int>(queued_count); }, 10s));
-    EXPECT_EQ(pool.pending(), 0u);
-  }
-}
-
-/**
- * @brief Tasks that wait run at the same time, not one after another.
- *
- * Four 150ms tasks on four workers, against a loose bound: a pool that serialised them costs 600ms.
- */
-TEST(shared_executor_tests, tasks_run_concurrently) {
-  const auto started = std::chrono::steady_clock::now();
-
-  {
-    executor pool(4);
-    pool.start();
-    for (int i = 0; i < 4; ++i) {
-      pool.add_task([] { std::this_thread::sleep_for(150ms); }, ignore_result);
-    }
-  }
-
-  const auto elapsed = std::chrono::steady_clock::now() - started;
-  EXPECT_LT(elapsed, 500ms);
 }
 
 /**
@@ -312,7 +159,8 @@ TEST(shared_executor_tests, concurrent_submission_loses_nothing) {
     for (int t = 0; t < submitters; ++t) {
       threads.emplace_back([&pool, &work] {
         for (int i = 0; i < per_thread; ++i) {
-          pool.add_task([&work] { work.run(); }, ignore_result);
+          pool.add_task(
+              pool.next_queue_id(), task_type::light, [&work] { work.run(); }, ignore_result);
         }
       });
     }
@@ -323,103 +171,6 @@ TEST(shared_executor_tests, concurrent_submission_loses_nothing) {
   }
 }
 
-/**
- * @brief A task that throws does not take its worker with it.
- *
- * The worker carries on, so what this reads is the task after the throw.
- */
-TEST(shared_executor_tests, a_throwing_task_does_not_stop_the_worker) {
-  mock_work work;
-  EXPECT_CALL(work, run()).Times(3);
-
-  {
-    executor pool(1);  // one worker, so the task after the throw is the same worker's
-    pool.start();
-
-    pool.add_task([&work] { work.run(); }, ignore_result);
-    pool.add_task([] { throw std::runtime_error("a task that throws"); }, ignore_result);
-    pool.add_task([&work] { work.run(); }, ignore_result);
-    pool.add_task([] { throw 42; }, ignore_result);  // not a std::exception; the catch-all arm
-    pool.add_task([&work] { work.run(); }, ignore_result);
-  }
-}
-
-/**
- * @brief What a task throws reaches the caller, and not only stderr.
- *
- * @remark Both arms are read: async catches a std::exception and anything else separately, and a
- * handler given only the first would leave the second as silent as it was.
- */
-TEST(shared_executor_tests, what_a_task_throws_reaches_the_caller) {
-  std::atomic_int reported = {0};
-  std::string reported_what;
-  std::atomic_int reported_unknown = {0};
-
-  {
-    executor executor(1);
-    executor.start();
-
-    executor.on_task_error = [&](std::exception_ptr thrown) {
-      reported.fetch_add(1, std::memory_order_relaxed);
-
-      try {
-        std::rethrow_exception(thrown);
-      } catch (const std::exception& e) {
-        reported_what = e.what();
-      } catch (...) {
-        reported_unknown.fetch_add(1, std::memory_order_relaxed);
-      }
-    };
-
-    executor.add_task([] { throw std::runtime_error("a task that throws"); }, ignore_result);
-    executor.add_task([] { throw 42; }, ignore_result);  // not a std::exception; the catch-all arm
-  }
-
-  EXPECT_EQ(reported.load(), 2) << "the executor swallowed what the tasks threw";
-  EXPECT_EQ(reported_what, "a task that throws");
-  EXPECT_EQ(reported_unknown.load(), 1);
-}
-
-/**
- * @brief stop() runs what was already submitted: a stopped worker drains its own queue.
- *
- * Each worker keeps its own queue, so work a worker was given before stop() is its to run. Nothing
- * is refused or dropped, so stderr says nothing about it.
- */
-TEST(shared_executor_tests, stop_runs_what_was_already_submitted) {
-  constexpr int queued_count = 4;
-
-  gate busy;
-  std::atomic_int ran = {0};
-
-  testing::internal::CaptureStderr();
-
-  {
-    executor executor(1);
-    executor.start();
-
-    // Occupies the only worker, so everything after it waits in its queue.
-    EXPECT_TRUE(executor.add_task([&busy] { busy(); }, ignore_result));
-    ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 5s));
-
-    for (int i = 0; i < queued_count; ++i) {
-      EXPECT_TRUE(executor.add_task([&ran] { ran.fetch_add(1, std::memory_order_relaxed); },
-                                    ignore_result));
-    }
-    EXPECT_EQ(executor.pending(), static_cast<std::size_t>(queued_count));
-
-    executor.stop();
-    busy.open();
-  }
-
-  const std::string reported = testing::internal::GetCapturedStderr();
-
-  EXPECT_EQ(ran.load(), queued_count) << "work submitted before stop() did not run";
-  EXPECT_THAT(reported, ::testing::Not(::testing::HasSubstr("refused")))
-      << "stderr held: " << reported;
-  EXPECT_THAT(reported, ::testing::Not(::testing::HasSubstr("dropped")))
-      << "stderr held: " << reported;
-}
 /**
  * @brief A task may add more work, and it runs.
  *
@@ -436,8 +187,10 @@ TEST(shared_executor_tests, a_task_can_add_more_work) {
     std::atomic_bool submitted = {false};
 
     pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&work, &pool, &submitted] {
-          submitted = pool.add_task([&work] { work.run(); }, ignore_result);
+          submitted = pool.add_task(
+              pool.next_queue_id(), task_type::light, [&work] { work.run(); }, ignore_result);
         },
         ignore_result);
 
@@ -465,10 +218,15 @@ TEST(shared_executor_tests, add_task_is_refused_once_the_pool_is_shutting_down) 
   std::atomic_bool started = {false};
 
   running_pool->add_task(
+      running_pool->next_queue_id(), task_type::light,
       [running_pool, &refused, &started] {
         started = true;
-        refused =
-            wait_for([running_pool] { return !running_pool->add_task([] {}, ignore_result); }, 10s);
+        refused = wait_for(
+            [running_pool] {
+              return !running_pool->add_task(
+                  running_pool->next_queue_id(), task_type::light, [] {}, ignore_result);
+            },
+            10s);
       },
       ignore_result);
 
@@ -496,9 +254,12 @@ TEST(shared_executor_tests, a_running_task_cannot_add_work_once_the_pool_stops) 
     pool.start();
 
     pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&pool, &hold, &refused, &spawned] {
           hold();  // released once the pool has been stopped
-          refused = !pool.add_task([&spawned] { spawned = true; }, ignore_result);
+          refused = !pool.add_task(
+              pool.next_queue_id(), task_type::light, [&spawned] { spawned = true; },
+              ignore_result);
         },
         ignore_result);
 
@@ -510,31 +271,6 @@ TEST(shared_executor_tests, a_running_task_cannot_add_work_once_the_pool_stops) 
 
   EXPECT_TRUE(refused.load()) << "a stopped pool took work from a task it was still running";
   EXPECT_FALSE(spawned.load()) << "a refused task cannot have run";
-}
-
-/**
- * @brief pending() is the queue's depth, not the pool's occupancy.
- */
-TEST(shared_executor_tests, pending_counts_only_what_is_waiting) {
-  gate busy;
-
-  {
-    executor pool(1);
-    pool.start();
-
-    pool.add_task([&busy] { busy(); }, ignore_result);
-    ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 5s));
-
-    // The task at the gate is the worker's, not the queue's.
-    EXPECT_EQ(pool.pending(), 0u);
-
-    pool.add_task([] {}, ignore_result);
-    EXPECT_EQ(pool.pending(), 1u);
-
-    busy.open();
-
-    EXPECT_TRUE(wait_for([&pool] { return pool.pending() == 0u; }, 5s));
-  }
 }
 
 /**
@@ -558,8 +294,9 @@ TEST(shared_executor_tests, an_unstarted_pool_refuses_work) {
   {
     executor pool(2);
 
-    EXPECT_FALSE(
-        pool.add_task([&ran] { ran.fetch_add(1, std::memory_order_relaxed); }, ignore_result));
+    EXPECT_FALSE(pool.add_task(
+        pool.next_queue_id(), task_type::light,
+        [&ran] { ran.fetch_add(1, std::memory_order_relaxed); }, ignore_result));
     EXPECT_EQ(pool.pending(), 0u);
   }
 
@@ -591,7 +328,8 @@ TEST(shared_executor_tests, a_started_pool_runs_what_it_is_given) {
     pool.start();
 
     for (int i = 0; i < 8; ++i) {
-      EXPECT_TRUE(pool.add_task([&work] { work.run(); }, ignore_result));
+      EXPECT_TRUE(pool.add_task(
+          pool.next_queue_id(), task_type::light, [&work] { work.run(); }, ignore_result));
     }
   }
 }
@@ -610,13 +348,17 @@ TEST(shared_executor_tests, a_stopped_pool_can_be_started_again) {
     executor pool(1);
 
     pool.start();
-    EXPECT_TRUE(pool.add_task(task, ignore_result));
+    EXPECT_TRUE(pool.add_task(pool.next_queue_id(), task_type::light, task, ignore_result));
+    // Run before stop(), which drops what an ordered queue still holds.
+    ASSERT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s));
 
     pool.stop();
-    EXPECT_FALSE(pool.add_task(task, ignore_result)) << "a stopped pool took work";
+    EXPECT_FALSE(pool.add_task(pool.next_queue_id(), task_type::light, task, ignore_result))
+        << "a stopped pool took work";
 
     pool.start();
-    EXPECT_TRUE(pool.add_task(task, ignore_result)) << "a restarted pool refused work";
+    EXPECT_TRUE(pool.add_task(pool.next_queue_id(), task_type::light, task, ignore_result))
+        << "a restarted pool refused work";
   }
 
   EXPECT_EQ(ran.load(), 2);
@@ -652,6 +394,7 @@ TEST(shared_executor_tests, a_destructor_stuck_on_a_task_reports_why) {
     pool.start();
 
     pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&started, stall] {
           started.store(true);
           std::this_thread::sleep_for(stall);
@@ -668,54 +411,6 @@ TEST(shared_executor_tests, a_destructor_stuck_on_a_task_reports_why) {
       << "the stall went unreported; stderr held: " << reported;
   EXPECT_THAT(reported, ::testing::HasSubstr("waiting"))
       << "the stall went unreported; stderr held: " << reported;
-}
-
-/**
- * @brief A pool runs tasks that return a value.
- *
- * The callback throws each result away, so the count rather than the results is what this reads.
- */
-TEST(shared_executor_tests, a_pool_runs_tasks_that_return_a_value) {
-  using int_executor = untangle::shared_executor<std::function<int(void)>>;
-
-  constexpr int tasks = 16;
-  std::atomic_int ran = {0};
-
-  {
-    int_executor pool(2);
-    pool.start();
-
-    for (int i = 0; i < tasks; ++i) {
-      EXPECT_TRUE(pool.add_task([&ran] { return ran.fetch_add(1, std::memory_order_relaxed); },
-                                ignore_result));
-    }
-  }
-
-  EXPECT_EQ(ran.load(), tasks);
-}
-
-/**
- * @brief A pool runs a task type that is not a std::function.
- *
- * Any callable naming its own result_type will do, and such a pool never touches
- * std::function::result_type, which C++20 removed.
- */
-TEST(shared_executor_tests, a_pool_runs_a_task_type_that_is_not_a_std_function) {
-  using counting_executor = untangle::shared_executor<counting_task>;
-
-  constexpr int tasks = 16;
-  std::atomic_int ran = {0};
-
-  {
-    counting_executor pool(2);
-    pool.start();
-
-    for (int i = 0; i < tasks; ++i) {
-      EXPECT_TRUE(pool.add_task(counting_task{&ran}, ignore_result));
-    }
-  }
-
-  EXPECT_EQ(ran.load(), tasks);
 }
 
 namespace {
@@ -771,7 +466,8 @@ TEST(shared_executor_tests, submitting_moves_a_task_given_up_once) {
   const auto copies_before = move_counting_task::copies.load();
   const auto moves_before = move_counting_task::moves.load();
 
-  EXPECT_TRUE(pool.add_task(std::move(task), 7, ignore_result));
+  EXPECT_TRUE(
+      pool.add_task(pool.next_queue_id(), task_type::light, std::move(task), 7, ignore_result));
 
   EXPECT_EQ(move_counting_task::copies.load() - copies_before, 0)
       << "a task moved into add_task() was copied";
@@ -794,7 +490,7 @@ TEST(shared_executor_tests, submitting_copies_a_task_the_caller_keeps_once) {
   const auto copies_before = move_counting_task::copies.load();
   const auto moves_before = move_counting_task::moves.load();
 
-  EXPECT_TRUE(pool.add_task(task, 7, ignore_result));
+  EXPECT_TRUE(pool.add_task(pool.next_queue_id(), task_type::light, task, 7, ignore_result));
 
   EXPECT_EQ(move_counting_task::copies.load() - copies_before, 1)
       << "the queue does not hold one copy of the caller's task";
@@ -807,44 +503,6 @@ TEST(shared_executor_tests, submitting_copies_a_task_the_caller_keeps_once) {
 // The two cases below do not compile: executor.hpp:42 refuses a task type that takes arguments, so
 // the whole binary fails to build and the 25 cases above it cannot be run until the fix lands. They
 // are left live deliberately - the refusal is the finding, and a guarded case would hide it.
-
-/**
- * @brief A pool runs a task type that takes arguments and returns a value.
- *
- * The signature async::execution already accepts at its own door - an action and the arguments to
- * bind to it - asked of the pool. Nothing about the return is new: the callback throws it away,
- * exactly as in a_pool_runs_tasks_that_return_a_value. It is here because a task type is
- * one signature, and the pool has to carry both halves of it or neither.
- *
- * @remark Every worker is free as this adds, so each task goes straight to one rather than through
- * the queue. Which argument reaches which task is the claim; the order they arrive in is not, so
- * the expectations are set per value rather than in sequence.
- */
-TEST(shared_executor_tests, a_pool_runs_a_task_type_that_takes_arguments_and_returns_a_value) {
-  using numbered_executor = untangle::shared_executor<std::function<int(int)>>;
-
-  constexpr int task_count = 50;
-  mock_work work;
-
-  for (int i = 0; i < task_count; ++i) {
-    EXPECT_CALL(work, run_numbered(i));
-  }
-
-  {
-    numbered_executor pool(4);
-    pool.start();
-
-    for (int i = 0; i < task_count; ++i) {
-      // The return is dropped by the pool, so the mock call is what says the task body ran through.
-      EXPECT_TRUE(pool.add_task(
-          [&work](int n) {
-            work.run_numbered(n);
-            return n * 2;
-          },
-          i, ignore_result));
-    }
-  }
-}
 
 /**
  * @brief An argument survives the wait for a worker, and arrives with the task it was given to.
@@ -876,6 +534,7 @@ TEST(shared_executor_tests, an_argument_survives_the_queue) {
 
     // The only worker stops here, so nothing added after this can be handed to one.
     EXPECT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&blocker](int n) {
           blocker();
           return n;
@@ -886,6 +545,7 @@ TEST(shared_executor_tests, an_argument_survives_the_queue) {
 
     for (int i = 0; i < task_count; ++i) {
       EXPECT_TRUE(pool.add_task(
+          pool.next_queue_id(), task_type::light,
           [&work](int n) {
             work.run_numbered(n);
             return n * 2;
@@ -917,6 +577,7 @@ TEST(shared_executor_tests, a_task_notifies_its_callback_with_the_result) {
     pool.start();
 
     EXPECT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&ran](int n) {
           ran = true;
           return n * 2;
@@ -942,6 +603,7 @@ TEST(shared_executor_tests, a_callback_survives_the_queue) {
 
     // The only worker stops here, so what follows cannot be handed to one.
     EXPECT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&blocker](int n) {
           blocker();
           return n;
@@ -950,8 +612,9 @@ TEST(shared_executor_tests, a_callback_survives_the_queue) {
     ASSERT_TRUE(wait_for([&blocker] { return blocker.arrived() == 1; }, 2s))
         << "the worker never reached the gate, so the task below was not queued";
 
-    EXPECT_TRUE(pool.add_task([](int n) { return n * 2; }, 21,
-                              [&reported](int result) { reported.store(result); }));
+    EXPECT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light, [](int n) { return n * 2; }, 21,
+        [&reported](int result) { reported.store(result); }));
 
     EXPECT_EQ(pool.pending(), 1u) << "the task did not wait in the queue";
 
@@ -959,24 +622,6 @@ TEST(shared_executor_tests, a_callback_survives_the_queue) {
   }
 
   EXPECT_EQ(reported.load(), 42) << "a task run from the queue never notified its callback";
-}
-
-TEST(shared_executor_tests, a_void_task_notifies_that_it_finished) {
-  // The half no earlier case covered, and the reason a task's callback is required rather than
-  // inferred: a task with no result still has a completion to report.
-  constexpr int task_count = 8;
-  std::atomic_int notified = {0};
-
-  {
-    executor pool(2);
-    pool.start();
-
-    for (int i = 0; i < task_count; ++i) {
-      EXPECT_TRUE(pool.add_task([] {}, [&notified] { notified.fetch_add(1); }));
-    }
-  }
-
-  EXPECT_EQ(notified.load(), task_count) << "a void task finished without saying so";
 }
 
 TEST(shared_executor_tests, a_task_that_cannot_notify_is_refused) {
@@ -994,6 +639,7 @@ TEST(shared_executor_tests, a_task_that_cannot_notify_is_refused) {
     pool.start();
 
     EXPECT_FALSE(pool.add_task(
+        pool.next_queue_id(), task_type::light,
         [&ran](int n) {
           ran = true;
           return n * 2;
@@ -1020,8 +666,10 @@ TEST(shared_executor_tests, a_task_that_throws_does_not_notify_and_reaches_the_c
     };
     pool.start();
 
-    EXPECT_TRUE(pool.add_task([](int) -> int { throw std::runtime_error("task failed"); }, 1,
-                              [&notified](int) { notified = true; }));
+    EXPECT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light,
+        [](int) -> int { throw std::runtime_error("task failed"); }, 1,
+        [&notified](int) { notified = true; }));
   }
 
   EXPECT_EQ(reported_errors.load(), 1) << "what the task threw never reached on_task_error";
@@ -1050,7 +698,9 @@ TEST(shared_executor_tests, destroying_a_pool_under_load_does_not_race_its_worke
     pool.start();
 
     for (int i = 0; i < tasks_per_round; ++i) {
-      pool.add_task([&ran] { ran.fetch_add(1, std::memory_order_relaxed); }, ignore_result);
+      pool.add_task(
+          pool.next_queue_id(), task_type::light,
+          [&ran] { ran.fetch_add(1, std::memory_order_relaxed); }, ignore_result);
     }
 
     // Deliberately no wait: a backed-up queue is what puts workers inside take_next_task().
@@ -1091,6 +741,7 @@ TEST(shared_executor_tests, destroying_a_pool_with_tasks_queued_does_not_race_th
 
     for (int i = 0; i < tasks_per_round; ++i) {
       pool.add_task(
+          pool.next_queue_id(), task_type::light,
           [&ran](int n) {
             ran.fetch_add(1, std::memory_order_relaxed);
             return n * 2;
@@ -1128,7 +779,8 @@ TEST(shared_executor_tests, wait_is_reusable_and_the_pool_runs_what_comes_after)
   pool.start();
 
   for (int round = 1; round <= rounds; ++round) {
-    EXPECT_TRUE(pool.add_task([&ran] { ran.fetch_add(1); }, ignore_result))
+    EXPECT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result))
         << "round " << round << " was refused, so wait() did not leave the pool accepting";
 
     pool.wait();  // deliberately no start() in between
@@ -1146,36 +798,17 @@ TEST(shared_executor_tests, wait_leaves_a_pool_that_is_not_running_alone) {
   executor pool(1);
 
   pool.wait();  // never started, so there is nothing to drain and nothing to resume
-  EXPECT_FALSE(pool.add_task([] {}, ignore_result)) << "wait() left an unstarted pool accepting";
+  EXPECT_FALSE(pool.add_task(
+      pool.next_queue_id(), task_type::light, [] {}, ignore_result))
+      << "wait() left an unstarted pool accepting";
 
   pool.start();
   pool.stop();
 
   pool.wait();
-  EXPECT_FALSE(pool.add_task([] {}, ignore_result)) << "wait() left a stopped pool accepting";
-}
-
-/**
- * @brief wait() returns once the queue is empty and every callback has run.
- *
- * More tasks than workers, so most of this waits in pending_ rather than in flight. A callback runs
- * inside the worker's drain, which is what makes it part of the drain rather than after it.
- */
-TEST(shared_executor_tests, wait_drains_the_queue_and_every_callback_with_it) {
-  constexpr int task_count = 32;
-  std::atomic_int notified = {0};
-
-  executor pool(2);
-  pool.start();
-
-  for (int i = 0; i < task_count; ++i) {
-    ASSERT_TRUE(pool.add_task([] {}, [&notified] { notified.fetch_add(1); }));
-  }
-
-  pool.wait();
-
-  EXPECT_EQ(notified.load(), task_count) << "wait() returned before every callback had run";
-  EXPECT_EQ(pool.pending(), 0u) << "wait() returned with work still queued";
+  EXPECT_FALSE(pool.add_task(
+      pool.next_queue_id(), task_type::light, [] {}, ignore_result))
+      << "wait() left a stopped pool accepting";
 }
 
 /**
@@ -1191,7 +824,7 @@ TEST(shared_executor_tests, wait_refuses_new_work_until_it_returns) {
   executor pool(1);
   pool.start();
 
-  pool.add_task([&busy] { busy(); }, ignore_result);
+  pool.add_task(pool.next_queue_id(), task_type::light, [&busy] { busy(); }, ignore_result);
   ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 5s));
 
   // On its own thread, because it blocks until the gate opens below.
@@ -1200,7 +833,11 @@ TEST(shared_executor_tests, wait_refuses_new_work_until_it_returns) {
     returned = true;
   });
 
-  EXPECT_TRUE(wait_for([&pool] { return !pool.add_task([] {}, ignore_result); }, 5s))
+  EXPECT_TRUE(wait_for(
+      [&pool] {
+        return !pool.add_task(pool.next_queue_id(), task_type::light, [] {}, ignore_result);
+      },
+      5s))
       << "the pool kept accepting work while a wait() was draining it";
 
   busy.open();
@@ -1208,7 +845,9 @@ TEST(shared_executor_tests, wait_refuses_new_work_until_it_returns) {
   EXPECT_TRUE(wait_for([&returned] { return returned.load(); }, 10s)) << "wait() never returned";
   waiter.join();
 
-  EXPECT_TRUE(pool.add_task([] {}, ignore_result)) << "wait() did not put accepting back";
+  EXPECT_TRUE(pool.add_task(
+      pool.next_queue_id(), task_type::light, [] {}, ignore_result))
+      << "wait() did not put accepting back";
 }
 
 /**
@@ -1230,19 +869,25 @@ TEST(shared_executor_tests, concurrent_waits_leave_the_pool_accepting) {
     executor pool(1);
     pool.start();
 
-    pool.add_task([&busy] { busy(); }, ignore_result);
+    pool.add_task(pool.next_queue_id(), task_type::light, [&busy] { busy(); }, ignore_result);
     ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 5s)) << "round " << round;
 
     // Behind the held worker, so both waits have a queue to drain rather than nothing to do.
     for (int i = 0; i < queued_count; ++i) {
-      ASSERT_TRUE(pool.add_task([&ran] { ran.fetch_add(1); }, ignore_result)) << "round " << round;
+      ASSERT_TRUE(pool.add_task(
+          pool.next_queue_id(), task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result))
+          << "round " << round;
     }
 
     std::thread first([&pool] { pool.wait(); });
     std::thread second([&pool] { pool.wait(); });
 
     // A refusal is the only observable sign that a wait is under way, and it queues nothing.
-    ASSERT_TRUE(wait_for([&pool] { return !pool.add_task([] {}, ignore_result); }, 5s))
+    ASSERT_TRUE(wait_for(
+        [&pool] {
+          return !pool.add_task(pool.next_queue_id(), task_type::light, [] {}, ignore_result);
+        },
+        5s))
         << "round " << round;
 
     busy.open();
@@ -1253,7 +898,8 @@ TEST(shared_executor_tests, concurrent_waits_leave_the_pool_accepting) {
     ASSERT_EQ(ran.load(), queued_count)
         << "round " << round << ": a wait returned with work queued";
 
-    ASSERT_TRUE(pool.add_task([&ran] { ran.fetch_add(1); }, ignore_result))
+    ASSERT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result))
         << "round " << round << ": two overlapping waits left the pool refusing work";
 
     pool.wait();
@@ -1277,7 +923,8 @@ TEST(shared_executor_tests, wait_wakes_as_soon_as_the_pool_drains) {
 
   const auto start = std::chrono::steady_clock::now();
   for (int round = 0; round < rounds; ++round) {
-    ASSERT_TRUE(pool.add_task([&ran] { ran.fetch_add(1); }, ignore_result));
+    ASSERT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
     pool.wait();
   }
   const auto took = std::chrono::steady_clock::now() - start;
@@ -1301,57 +948,6 @@ struct open_on_exit {
 };
 
 /**
- * @brief A task given to a busy worker waits for that worker, even when another goes idle.
- *
- * Each worker keeps its own queue, filled at submission: the pool balances by count, not by how
- * long the work takes.
- */
-TEST(shared_executor_tests, a_task_waits_for_the_worker_it_was_given) {
-  gate busy_a;
-  gate busy_b;
-  std::atomic_int ran = {0};
-  executor pool(2);
-  open_on_exit opener{busy_a, busy_b};
-  pool.start();
-
-  // Worker 0 is tried first, so each gate lands on its own worker.
-  ASSERT_TRUE(pool.add_task([&busy_a] { busy_a(); }, ignore_result));
-  ASSERT_TRUE(wait_for([&busy_a] { return busy_a.arrived() == 1; }, 2s));
-  ASSERT_TRUE(pool.add_task([&busy_b] { busy_b(); }, ignore_result));
-  ASSERT_TRUE(wait_for([&busy_b] { return busy_b.arrived() == 1; }, 2s));
-
-  // Both workers hold one each, so these alternate: two per worker.
-  for (int i = 0; i < 4; ++i) {
-    ASSERT_TRUE(pool.add_task([&ran] { ran.fetch_add(1); }, ignore_result));
-  }
-
-  busy_a.open();
-  std::this_thread::sleep_for(100ms);
-  EXPECT_EQ(ran.load(), 2) << "the freed worker ran tasks given to the other";
-
-  busy_b.open();
-  EXPECT_TRUE(wait_for([&ran] { return ran.load() == 4; }, 2s));
-}
-
-/**
- * @brief Tasks submitted back to back to an idle pool go to different workers.
- */
-TEST(shared_executor_tests, a_burst_is_spread_over_idle_workers) {
-  gate busy_a;
-  gate busy_b;
-  executor pool(2);
-  open_on_exit opener{busy_a, busy_b};
-  pool.start();
-
-  // Without waiting in between: the second must not queue behind the first.
-  ASSERT_TRUE(pool.add_task([&busy_a] { busy_a(); }, ignore_result));
-  ASSERT_TRUE(pool.add_task([&busy_b] { busy_b(); }, ignore_result));
-
-  EXPECT_TRUE(wait_for([&] { return busy_a.arrived() == 1 && busy_b.arrived() == 1; }, 2s))
-      << "both tasks went to one worker";
-}
-
-/**
  * @brief An empty action or callback is refused by the pool itself, without a word on stderr.
  *
  * The answer is the whole report, as before the workers kept their own queues: no worker is asked,
@@ -1364,35 +960,16 @@ TEST(shared_executor_tests, an_empty_task_is_refused_without_a_word) {
     executor pool(1);
     pool.start();
 
-    EXPECT_FALSE(pool.add_task(std::function<void()>{}, ignore_result)) << "an empty action ran";
-    EXPECT_FALSE(pool.add_task([] {}, std::function<void()>{})) << "an empty callback was taken";
+    EXPECT_FALSE(pool.add_task(pool.next_queue_id(), task_type::light, std::function<void()>{},
+                               ignore_result))
+        << "an empty action ran";
+    EXPECT_FALSE(pool.add_task(
+        pool.next_queue_id(), task_type::light, [] {}, std::function<void()>{}))
+        << "an empty callback was taken";
   }
 
   const std::string reported = testing::internal::GetCapturedStderr();
   EXPECT_EQ(reported, "") << "a refusal the caller is told about was also printed";
-}
-
-/**
- * @brief A refused task leaves its worker free: the next task still goes to the warmest worker.
- *
- * A worker counts the tasks it was given until it drains; one it never took must not count, or an
- * idle worker looks busy until it is given real work.
- */
-TEST(shared_executor_tests, a_refused_task_leaves_its_worker_free) {
-  executor pool(2);
-  pool.start();
-
-  std::thread::id first;
-  ASSERT_TRUE(pool.add_task([&first] { first = std::this_thread::get_id(); }, ignore_result));
-  pool.wait();
-
-  EXPECT_FALSE(pool.add_task([] {}, std::function<void()>{}));
-
-  std::thread::id second;
-  ASSERT_TRUE(pool.add_task([&second] { second = std::this_thread::get_id(); }, ignore_result));
-  pool.wait();
-
-  EXPECT_EQ(second, first) << "the refused task left the warmest worker looking busy";
 }
 
 /**
@@ -1441,7 +1018,9 @@ TEST(shared_executor_tests, two_pools_name_their_workers_apart) {
     {
       executor pool(1);
       pool.start();
-      ASSERT_TRUE(pool.add_task([] { throw std::runtime_error("expected"); }, ignore_result));
+      ASSERT_TRUE(pool.add_task(
+          pool.next_queue_id(), task_type::light, [] { throw std::runtime_error("expected"); },
+          ignore_result));
       pool.wait();
     }
     name = worker_named_in(testing::internal::GetCapturedStderr());
@@ -1459,7 +1038,9 @@ TEST(shared_executor_tests, a_named_pool_prefixes_its_workers) {
   {
     executor pool(1, "store_a");
     pool.start();
-    ASSERT_TRUE(pool.add_task([] { throw std::runtime_error("expected"); }, ignore_result));
+    ASSERT_TRUE(pool.add_task(
+        pool.next_queue_id(), task_type::light, [] { throw std::runtime_error("expected"); },
+        ignore_result));
     pool.wait();
   }
 
@@ -1480,8 +1061,6 @@ TEST(shared_executor_tests, a_pool_is_neither_copied_nor_moved) {
 
 namespace {
 
-using untangle::task_type;
-
 //! What the pool prints when a heavy task finds no heavy worker.
 constexpr std::string_view no_heavy_workers = "no heavy workers";
 
@@ -1500,8 +1079,8 @@ std::size_t occurrences(const std::string& text, std::string_view needle) {
  */
 std::string worker_running(executor& pool, task_type type) {
   testing::internal::CaptureStderr();
-  const bool taken =
-      pool.add_task(type, [] { throw std::runtime_error("expected"); }, ignore_result);
+  const bool taken = pool.add_task(
+      pool.next_queue_id(), type, [] { throw std::runtime_error("expected"); }, ignore_result);
   pool.wait();
   const std::string reported = testing::internal::GetCapturedStderr();
   return taken ? worker_named_in(reported) : std::string{};
@@ -1532,25 +1111,6 @@ TEST(shared_executor_tests, a_pool_built_with_one_count_has_light_workers) {
 }
 
 /**
- * @brief Heavy work holding every heavy worker does not hold up a light task.
- */
-TEST(shared_executor_tests, a_light_task_does_not_wait_for_heavy_work) {
-  gate heavy;
-  gate unused;
-  std::atomic_int ran = {0};
-  executor pool(1, 1);
-  open_on_exit opener{heavy, unused};
-  pool.start();
-
-  ASSERT_TRUE(pool.add_task(task_type::heavy, [&heavy] { heavy(); }, ignore_result));
-  ASSERT_TRUE(wait_for([&heavy] { return heavy.arrived() == 1; }, 2s));
-
-  ASSERT_TRUE(pool.add_task(task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
-  EXPECT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s))
-      << "the light task waited behind the heavy one";
-}
-
-/**
  * @brief A heavy task waits for a heavy worker, even while a light worker is idle.
  */
 TEST(shared_executor_tests, a_heavy_task_waits_for_a_heavy_worker) {
@@ -1561,10 +1121,12 @@ TEST(shared_executor_tests, a_heavy_task_waits_for_a_heavy_worker) {
   open_on_exit opener{heavy, unused};
   pool.start();
 
-  ASSERT_TRUE(pool.add_task(task_type::heavy, [&heavy] { heavy(); }, ignore_result));
+  ASSERT_TRUE(
+      pool.add_task(pool.next_queue_id(), task_type::heavy, [&heavy] { heavy(); }, ignore_result));
   ASSERT_TRUE(wait_for([&heavy] { return heavy.arrived() == 1; }, 2s));
 
-  ASSERT_TRUE(pool.add_task(task_type::heavy, [&ran] { ran.fetch_add(1); }, ignore_result));
+  ASSERT_TRUE(pool.add_task(
+      pool.next_queue_id(), task_type::heavy, [&ran] { ran.fetch_add(1); }, ignore_result));
   std::this_thread::sleep_for(100ms);
   EXPECT_EQ(ran.load(), 0) << "the heavy task ran on the light worker";
 
@@ -1582,8 +1144,10 @@ TEST(shared_executor_tests, a_burst_of_heavy_tasks_is_spread_over_idle_heavy_wor
   open_on_exit opener{busy_a, busy_b};
   pool.start();
 
-  ASSERT_TRUE(pool.add_task(task_type::heavy, [&busy_a] { busy_a(); }, ignore_result));
-  ASSERT_TRUE(pool.add_task(task_type::heavy, [&busy_b] { busy_b(); }, ignore_result));
+  ASSERT_TRUE(pool.add_task(
+      pool.next_queue_id(), task_type::heavy, [&busy_a] { busy_a(); }, ignore_result));
+  ASSERT_TRUE(pool.add_task(
+      pool.next_queue_id(), task_type::heavy, [&busy_b] { busy_b(); }, ignore_result));
 
   EXPECT_TRUE(wait_for([&] { return busy_a.arrived() == 1 && busy_b.arrived() == 1; }, 2s))
       << "both heavy tasks went to one heavy worker";
@@ -1601,7 +1165,8 @@ TEST(shared_executor_tests, a_heavy_task_without_heavy_workers_runs_light_and_wa
     executor pool(2);
     pool.start();
     for (int i = 0; i < 3; ++i) {
-      EXPECT_TRUE(pool.add_task(task_type::heavy, [&ran] { ran.fetch_add(1); }, ignore_result));
+      EXPECT_TRUE(pool.add_task(
+          pool.next_queue_id(), task_type::heavy, [&ran] { ran.fetch_add(1); }, ignore_result));
     }
     pool.wait();
   }
@@ -1609,25 +1174,6 @@ TEST(shared_executor_tests, a_heavy_task_without_heavy_workers_runs_light_and_wa
 
   EXPECT_EQ(ran.load(), 3) << "a heavy task did not run";
   EXPECT_EQ(occurrences(reported, no_heavy_workers), 1u) << "the pool printed: " << reported;
-}
-
-/**
- * @brief An untyped task runs on any worker, heavy ones included, as before task types.
- */
-TEST(shared_executor_tests, an_untyped_task_runs_on_any_worker) {
-  gate light;
-  gate unused;
-  std::atomic_int ran = {0};
-  executor pool(1, 1);
-  open_on_exit opener{light, unused};
-  pool.start();
-
-  ASSERT_TRUE(pool.add_task(task_type::light, [&light] { light(); }, ignore_result));
-  ASSERT_TRUE(wait_for([&light] { return light.arrived() == 1; }, 2s));
-
-  ASSERT_TRUE(pool.add_task([&ran] { ran.fetch_add(1); }, ignore_result));
-  EXPECT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s))
-      << "the untyped task waited for the light worker while the heavy one was idle";
 }
 
 /**
@@ -1639,23 +1185,27 @@ TEST(shared_executor_tests, a_pool_with_no_light_workers_is_refused) {
   EXPECT_NO_THROW(executor(1, 0));
 }
 
-/**
- * @brief A typed task's callback is notified, as an untyped one's is.
- */
-TEST(shared_executor_tests, a_typed_task_notifies_its_callback) {
-  std::atomic_int notified = {0};
-  executor pool(1, 1);
-  pool.start();
-
-  ASSERT_TRUE(pool.add_task(task_type::heavy, [] {}, [&notified] { notified.fetch_add(1); }));
-  ASSERT_TRUE(pool.add_task(task_type::light, [] {}, [&notified] { notified.fetch_add(1); }));
-  pool.wait();
-
-  EXPECT_EQ(notified.load(), 2);
-}
-
 // Ordered queues (FEATURE_PLAN.md, step 9): tasks added to one queue never overlap and finish in
 // the order they were added, whichever worker their type picks.
+
+/**
+ * @brief Whether a shared pool still has a door that skips the ordered queues.
+ */
+template <typename poolT>
+constexpr bool takes_a_task_without_a_queue = requires(poolT& pool) {
+  pool.add_task(std::function<void(void)>{}, ignore_result);
+} || requires(poolT& pool) {
+  pool.add_task(task_type::light, std::function<void(void)>{}, ignore_result);
+};
+
+/**
+ * @brief Every task goes through an ordered queue: one that skipped them would race its owner's
+ * other tasks.
+ */
+TEST(shared_executor_tests, a_task_cannot_skip_the_ordered_queues) {
+  EXPECT_FALSE(takes_a_task_without_a_queue<executor>)
+      << "the pool still takes a task without a queue";
+}
 
 /**
  * @brief Two calls to next_queue_id() never return the same id, and none is 0.

@@ -125,8 +125,8 @@ notifying door builds an `untangle::task<R>` through `untangle::bind_task()` ins
 | 9.4 ✅ | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | `README.md` has an ordered queues section; refman 45 pages, no warnings; every file LF — **DONE** |
 | 9.5 ✅ | checks: Debug, ASan, TSan; the ordered cases 50 times; the bench; fluxcpp | — | 125 of 125 on Debug, ASan and TSan; the 13 ordered cases 50 of 50 under TSan and ASan; the bench builds; fluxcpp 37 of 37 on Debug, ASan and TSan — **DONE** |
 | **10** | **a shared pool takes tasks that skip the ordered queues: the untyped and typed `add_task()`, two overloads each, which no owner needs and through which an owner's state races** | `shared_executor.hpp:263`, `:289`, `:316`, `:340`; `pick_worker()` `:535`; `give_to_worker()` `:604` | planned 2026-12-13 — OPEN |
-| 10.1 | tests first: 21 cases dropped, 30 moved to the ordered door, one new | `test/shared_executor_tests.cpp` | 51 cases; on Debug, ASan and TSan the new one fails until 10.2, and two moved ones show that `pending()` counts a new queue's task twice while its drain waits on a busy worker (50 report 100), `FIX_PLAN.md` step 42 — written, in review |
-| 10.2 | the removal: the four overloads, the untyped `pick_worker()`, `give_to_worker()` | `shared_executor.hpp` | OPEN |
+| 10.1 ✅ | tests first: 21 cases dropped, 30 moved to the ordered door, one new | `test/shared_executor_tests.cpp` | 51 cases; the new one failed until 10.2; two moved ones found `pending()` counting a new queue's task twice, fixed as `FIX_PLAN.md` step 42 (`5dd675e`) — **DONE** |
+| 10.2 ✅ | the removal: the four overloads, the untyped `pick_worker()`, `give_to_worker()` | `shared_executor.hpp` | the ordered doors' docs took on the untyped door's; 105 of 105 on Debug, ASan and TSan; refman 43 pages, no warnings — **DONE** |
 | 10.3 | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | OPEN |
 | 10.4 | checks: Debug, ASan, TSan; the bench; fluxcpp | — | OPEN |
 
