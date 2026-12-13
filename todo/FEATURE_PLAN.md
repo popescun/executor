@@ -27,6 +27,8 @@ were judged convoluted and kept as a POC (a local stash), not landed. Step 8 is 
 `owned_executor`, identical to the pool before step 7, and a `shared_executor` with step 7's types.
 Step 9 gives the shared one ordered queues, by a queue id, as a drain loop; its async door,
 `add_queued_task()` made public, is in (`ab267f3`).
+**2026-12-13 — step 9 done (`d0a3861`); step 10 opened.** The shared pool's four doors that skip the
+ordered queues go: no owner needs them, and an owner that holds state races through them.
 
 **Baseline.** `executor` at `c2bf9f0`, `async` at `985a991`, `actuator` at `a8b8b47`. Sites are line
 numbers at those commits and move with every step that lands.
@@ -122,6 +124,11 @@ notifying door builds an `untangle::task<R>` through `untangle::bind_task()` ins
 | 9.3 ✅ | the drain: `add_drain()`, `drain()`, `stopped_`, `ordered_queues_` | `shared_executor.hpp` | 125 of 125 on Debug, ASan and TSan — **DONE** |
 | 9.4 ✅ | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | `README.md` has an ordered queues section; refman 45 pages, no warnings; every file LF — **DONE** |
 | 9.5 ✅ | checks: Debug, ASan, TSan; the ordered cases 50 times; the bench; fluxcpp | — | 125 of 125 on Debug, ASan and TSan; the 13 ordered cases 50 of 50 under TSan and ASan; the bench builds; fluxcpp 37 of 37 on Debug, ASan and TSan — **DONE** |
+| **10** | **a shared pool takes tasks that skip the ordered queues: the untyped and typed `add_task()`, two overloads each, which no owner needs and through which an owner's state races** | `shared_executor.hpp:263`, `:289`, `:316`, `:340`; `pick_worker()` `:535`; `give_to_worker()` `:604` | planned 2026-12-13 — OPEN |
+| 10.1 | tests first: 21 cases dropped, 30 moved to the ordered door, one new | `test/shared_executor_tests.cpp` | 51 cases; on Debug, ASan and TSan the new one fails until 10.2, and two moved ones show that `pending()` counts a new queue's task twice while its drain waits on a busy worker (50 report 100), `FIX_PLAN.md` step 42 — written, in review |
+| 10.2 | the removal: the four overloads, the untyped `pick_worker()`, `give_to_worker()` | `shared_executor.hpp` | OPEN |
+| 10.3 | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | OPEN |
+| 10.4 | checks: Debug, ASan, TSan; the bench; fluxcpp | — | OPEN |
 
 ### Step 1 ✅ · `add_task()` renamed `add_action()` — DONE
 
@@ -498,6 +505,51 @@ reused below.
 > - **9.5 · Checks:** Debug, ASan and TSan green; the ordered cases 50 times under TSan and ASan;
 >   the bench builds; fluxcpp green against it.
 > - **Order:** this repo, then fluxcpp's pin.
+
+### Step 10 · a shared pool takes tasks that skip the ordered queues — OPEN
+`shared_executor.hpp`, after step 9 · planned 2026-12-13, sites at `d0a3861`
+
+**The problem.** Step 9 gave `shared_executor` ordered queues, but it kept step 7's four doors:
+`add_task(task, ...)` and `add_task(type, task, ...)`, each copying or moving the task. Their tasks go
+to any worker, or any of a type, and skip the queues, so an owner that holds state, such as a fluxcpp
+store, has its tasks overlap and reorder: what step 9 exists to prevent. Step 7 kept the untyped
+door "with any worker and no extra cost", step 8 copied both into the shared pool, and step 9 never
+revisited them. No owner needs them: a task whose order does not matter takes a queue of its own,
+`add_task(pool.next_queue_id(), type, task, ...)`.
+
+> Agreed with the user 2026-12-13, nothing written:
+> - **Remove the four.** If a use for unordered tasks turns up (user: unlikely), they come back.
+> - **Dead with them:** the untyped `pick_worker()` and `give_to_worker()`. The typed
+>   `pick_worker(type)`, `given_` and the heavy fallback stay: the drain uses them.
+> - **`owned_executor` is not touched:** its untyped door is its only one.
+> - **10.1 · Tests first.** Of the 58 cases before the ordered ones, 7 never add a task and stay.
+>   - **Dropped, 21:** covered by an ordered case, or about placement through the untyped
+>     `pick_worker()`. `the_queue_preserves_submission_order`, `every_submitted_task_runs_exactly_once`,
+>     `tasks_run_concurrently`, `a_throwing_task_does_not_stop_the_worker`,
+>     `what_a_task_throws_reaches_the_caller`, `pending_counts_only_what_is_waiting`,
+>     `wait_drains_the_queue_and_every_callback_with_it`, `stop_runs_what_was_already_submitted`
+>     (`stop()` now drops a queue), `a_refused_task_leaves_its_worker_free`,
+>     `a_pool_runs_a_task_type_that_is_not_a_std_function`, `a_light_task_does_not_wait_for_heavy_work`,
+>     `tasks_queue_while_every_worker_is_busy`, `a_free_worker_takes_a_task_with_an_empty_queue`,
+>     `workers_take_the_queue_as_they_free_up`, `a_task_waits_for_the_worker_it_was_given`,
+>     `a_burst_is_spread_over_idle_workers`, `an_untyped_task_runs_on_any_worker`,
+>     `a_typed_task_notifies_its_callback`, `a_void_task_notifies_that_it_finished`,
+>     `a_pool_runs_tasks_that_return_a_value`,
+>     `a_pool_runs_a_task_type_that_takes_arguments_and_returns_a_value`.
+>   - **Moved to the ordered door, 30:** the lifecycle, `wait()`, naming, the door's own checks and
+>     the routing by type. Each task takes a queue of its own,
+>     `pool.add_task(pool.next_queue_id(), task_type::light, ...)`, or its own type, so a case tests
+>     what it tested. `submitting_copies_a_task_the_caller_keeps_once` reaches the copying ordered
+>     overload, which no case called.
+>   - **New, 1:** `a_task_cannot_skip_the_ordered_queues` asks at compile time whether the untyped
+>     and typed calls still compile, and fails until 10.2.
+>   - 51 cases, from 71.
+> - **10.2 · The removal**, in `shared_executor.hpp`: the four overloads, the untyped
+>   `pick_worker()`, `give_to_worker()`, and the doc blocks that name them.
+> - **10.3 · Docs:** `README.md`'s shared section and its light and heavy example through the ordered
+>   door; `tools/make_doc.sh` clean; every file LF.
+> - **10.4 · Checks:** Debug, ASan and TSan; the bench builds; fluxcpp green against it. Then
+>   fluxcpp's pin, then fluxcpp's step 1.
 
 ## Order
 
