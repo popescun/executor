@@ -13,8 +13,8 @@ A header-only library of two thread pools, each worker an
   heavy workers, so a few long tasks cannot hold every worker, and ordered queues, so one owner's
   tasks run one at a time and in order. See *the shared executor* below.
 
-Both take work the same way, and start, stop, wait and report failures the same way. The sections
-below hold for both, and show `owned_executor`.
+Both start, stop, wait and report failures the same way; the shared one takes work only through
+ordered queues. The sections below hold for both, and show `owned_executor`.
 
 ## requirements
 
@@ -145,12 +145,12 @@ pool's belief about its workers; this is the workers' own answer, and it cannot 
 ## the shared executor
 
 `shared_executor` is the pool to share: the application builds and starts it, and hands it to every
-owner by reference. It has everything above, and workers of two kinds.
+owner by reference. It starts, stops, waits and reports failures as above, but takes work only
+through ordered queues, on workers of two kinds.
 
-### light and heavy workers
+### ordered queues
 
-A shared pool has light workers, and may have heavy ones too. `untangle::task_type` says which kind
-may run a task:
+An owner takes a queue id, and adds its tasks to that queue with the kind of worker each needs:
 
 ```c++
 #include <shared_executor.hpp>
@@ -158,26 +158,6 @@ may run a task:
 untangle::shared_executor<std::function<void(void)>> pool(2, 2, "app");  // 2 light, 2 heavy
 pool.start();
 
-pool.add_task(untangle::task_type::heavy, [] { count_primes(); }, [] {});
-pool.add_task(untangle::task_type::light, [] { read_limit(); }, [] {});
-pool.add_task([] { anything(); }, [] {});  // untyped: any worker
-```
-
-A typed task goes to a worker of its type, picked as above within that type. Long tasks then hold
-only the heavy workers, and light ones keep running beside them. An untyped task goes to any
-worker, as before.
-
-`shared_executor(worker_count, name)` builds light workers only. A heavy task on such a pool, or on one
-built with no heavy workers, runs on a light worker, and the pool warns once on stderr that it
-should be built with `(light_count, heavy_count)`. A pool with no light worker is refused, as one
-with no worker is.
-
-### ordered queues
-
-One owner's tasks on a shared pool can run on two workers at once and finish out of order. An owner
-that needs them one at a time, in order, takes a queue id and adds its tasks to that queue:
-
-```c++
 const std::size_t queue = pool.next_queue_id();
 
 pool.add_task(queue, untangle::task_type::heavy, [] { rebuild_index(); }, [] {});
@@ -187,7 +167,8 @@ pool.add_task(queue, untangle::task_type::light, [] { read_limit(); }, [] {});  
 - **One at a time, in order.** A queue's next task starts once the previous one's callback has
   returned, on a worker of its own type. The order is that of the calls; two threads adding to one
   queue are not ordered between them.
-- **Queues run in parallel**, with each other and with tasks added without a queue.
+- **Queues run in parallel.** A task whose order does not matter takes a queue of its own:
+  `pool.add_task(pool.next_queue_id(), type, ...)`.
 - **An id costs nothing.** A queue exists only while it holds tasks, so an id is never released.
 - **A throw moves the queue on.** What a task or its callback throws goes to `on_task_error`, and
   the next task runs.
@@ -195,6 +176,17 @@ pool.add_task(queue, untangle::task_type::light, [] { read_limit(); }, [] {});  
   what they hold**, with a warning on stderr naming how many.
 - **A queue holds its worker** until it empties or its next task is of the other type, so tasks
   given to that worker wait behind it.
+
+### light and heavy workers
+
+A shared pool has light workers, and may have heavy ones too. `untangle::task_type` says which kind
+runs a task, and a task goes to a worker of its type, picked as above within that type. Long tasks
+then hold only the heavy workers, and light ones keep running beside them.
+
+`shared_executor(worker_count, name)` builds light workers only. A heavy task on such a pool, or on
+one built with no heavy workers, runs on a light worker, and the pool warns once on stderr that it
+should be built with `(light_count, heavy_count)`. A pool with no light worker is refused, as one
+with no worker is.
 
 ## running, stopping, restarting
 

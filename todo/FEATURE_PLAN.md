@@ -127,7 +127,7 @@ notifying door builds an `untangle::task<R>` through `untangle::bind_task()` ins
 | **10** | **a shared pool takes tasks that skip the ordered queues: the untyped and typed `add_task()`, two overloads each, which no owner needs and through which an owner's state races** | `shared_executor.hpp:263`, `:289`, `:316`, `:340`; `pick_worker()` `:535`; `give_to_worker()` `:604` | planned 2026-12-13 — OPEN |
 | 10.1 ✅ | tests first: 21 cases dropped, 30 moved to the ordered door, one new | `test/shared_executor_tests.cpp` | 51 cases; the new one failed until 10.2; two moved ones found `pending()` counting a new queue's task twice, fixed as `FIX_PLAN.md` step 42 (`5dd675e`) — **DONE** |
 | 10.2 ✅ | the removal: the four overloads, the untyped `pick_worker()`, `give_to_worker()` | `shared_executor.hpp` | the ordered doors' docs took on the untyped door's; 105 of 105 on Debug, ASan and TSan; refman 43 pages, no warnings — **DONE** |
-| 10.3 | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | OPEN |
+| 10.3 ✅ | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | `README.md`'s shared section leads with the ordered queues, its example through the ordered door; the doc blocks in 10.2; refman 43 pages, no warnings; every file LF — **DONE** |
 | 10.4 | checks: Debug, ASan, TSan; the bench; fluxcpp | — | OPEN |
 
 ### Step 1 ✅ · `add_task()` renamed `add_action()` — DONE
