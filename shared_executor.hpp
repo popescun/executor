@@ -648,22 +648,25 @@ class shared_executor {
       return true;
     }
 
+    // Counted before its drain, which pending() takes back from the workers' count.
+    queued_in_order_.fetch_add(1);
     bool taken = false;
     try {
       found->second.push_back({type, std::move(task)});
       taken = add_drain(queue_id, type);
     } catch (...) {
       // A queue with no drain would look busy to wait() for ever.
+      queued_in_order_.fetch_sub(1);
       refused = ordered_queues_.extract(found);
       throw;
     }
 
     if (!taken) {
+      queued_in_order_.fetch_sub(1);
       refused = ordered_queues_.extract(found);
       return false;
     }
 
-    queued_in_order_.fetch_add(1);
     return true;
   }
 
@@ -682,13 +685,25 @@ class shared_executor {
     const std::size_t index = pick_worker(type);
     given_[index].fetch_add(1, std::memory_order_relaxed);
 
-    if (workers_[index]->add_queued_task([this, queue_id, type, index] {
-          drain(queue_id, type, index);
-          return true;
-        })) {
+    // Counted before the worker can start it, so the drain never takes back an uncounted one.
+    drains_waiting_.fetch_add(1);
+    bool queued = false;
+    try {
+      queued = workers_[index]->add_queued_task([this, queue_id, type, index] {
+        drains_waiting_.fetch_sub(1);
+        drain(queue_id, type, index);
+        return true;
+      });
+    } catch (...) {
+      drains_waiting_.fetch_sub(1);
+      throw;
+    }
+
+    if (queued) {
       return true;
     }
 
+    drains_waiting_.fetch_sub(1);
     forget_given(index);
     return false;
   }
@@ -843,13 +858,18 @@ class shared_executor {
     }
   }
 
-  //! What the workers and the ordered queues hold queued, summed.
+  /**
+   * @brief What the workers and the ordered queues hold queued, summed. A drain waiting on a worker
+   * is not a task: its queue's tasks are counted already.
+   *
+   * @return The waiting tasks. Never below zero: a waiting drain's queue holds a counted task.
+   */
   std::size_t total_pending() const {
     std::size_t total = queued_in_order_.load();
     for (const auto& one : workers_) {
       total += one->pending();
     }
-    return total;
+    return total - drains_waiting_.load();
   }
 
   /**
@@ -965,6 +985,10 @@ class shared_executor {
 
   //! How many tasks the ordered queues hold, for \ref pending().
   std::atomic<std::size_t> queued_in_order_ = {0};
+
+  //! How many drains wait on a worker, not yet started: \ref pending() takes them back from the
+  //! workers' count.
+  std::atomic<std::size_t> drains_waiting_ = {0};
 
   //! Whether stop() was called since start(). Not running_, which wait() clears too and which must
   //! still drain.
