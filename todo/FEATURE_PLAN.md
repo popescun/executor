@@ -116,12 +116,12 @@ notifying door builds an `untangle::task<R>` through `untangle::bind_task()` ins
 | 8.3 ✅ | `shared_executor.hpp`: `f0de732:executor.hpp`, renamed; `unnamed_shared_pools` | `shared_executor.hpp` | diff shows renames only; both headers compile in one file; 112 of 112 on Debug, ASan and TSan — **DONE** (`06e4b96`) |
 | 8.4 ✅ | users and docs: `executor.hpp` removed, CMake, Doxyfile, CI, the bench, `README.md`, `tools/make_doc.sh`, LF | `Doxyfile`, CI, `bench/`, `README.md`, `doc/` | `README.md` names both, with a section for the shared one; refman 41 pages, no warnings; the bench builds — **DONE** (`505424d`) |
 | 8.5 ✅ | checks: Debug, ASan, TSan for both; the bench matches the original | — | 112 of 112; bench level but for one placement-sensitive case; fluxcpp 39 of 39 on all three, prototypes build — **DONE** |
-| **9** | **tasks from one owner on a shared pool overlap and finish out of order: ordered queues, as a drain loop, on `shared_executor`** | `shared_executor.hpp` | first implementation kept as a POC (stash), not landed; planned 2026-10-28, reworked 2026-10-30 — OPEN; after step 8 |
+| **9 ✅** | **tasks from one owner on a shared pool overlap and finish out of order: ordered queues, as a drain loop, on `shared_executor`** | `shared_executor.hpp` | first implementation kept as a POC (stash), not landed; planned 2026-10-28, reworked 2026-10-30 — **DONE** |
 | 9.1 ✅ | async bumped to `7464139`: `add_queued_task()` public | `async` (pin) | **DONE** (`ab267f3`) |
-| 9.2 | tests first: the POC's 10 cases; a throwing callback moves the queue on; an ordered queue takes any action type | `test/shared_executor_tests.cpp` | OPEN |
-| 9.3 | the drain: `add_drain()`, `drain()`, `stopped_`, `ordered_queues_` | `shared_executor.hpp` | OPEN |
-| 9.4 | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | OPEN |
-| 9.5 | checks: Debug, ASan, TSan; the ordered cases 50 times; the bench; fluxcpp | — | OPEN |
+| 9.2 ✅ | tests first: the POC's 10 cases; a throwing callback moves the queue on; an ordered queue takes any action type; `wait()` sees a hand-over | `test/shared_executor_tests.cpp` | 13 cases; the last fails without its guard — **DONE** |
+| 9.3 ✅ | the drain: `add_drain()`, `drain()`, `stopped_`, `ordered_queues_` | `shared_executor.hpp` | 125 of 125 on Debug, ASan and TSan — **DONE** |
+| 9.4 ✅ | docs: `README.md`, the doc blocks, `tools/make_doc.sh`, LF | `README.md`, `doc/` | `README.md` has an ordered queues section; refman 45 pages, no warnings; every file LF — **DONE** |
+| 9.5 ✅ | checks: Debug, ASan, TSan; the ordered cases 50 times; the bench; fluxcpp | — | 125 of 125 on Debug, ASan and TSan; the 13 ordered cases 50 of 50 under TSan and ASan; the bench builds; fluxcpp 37 of 37 on Debug, ASan and TSan — **DONE** |
 
 ### Step 1 ✅ · `add_task()` renamed `add_action()` — DONE
 
@@ -418,7 +418,7 @@ Original / owned. Level, but for one worker's empty batch, faster here in the ow
 same code that points to placement, the fast and slow modes step 7 recorded for this case; the two
 binaries' layouts were not compared.
 
-### Step 9 · one owner's tasks overlap and reorder on a shared pool — OPEN
+### Step 9 ✅ · one owner's tasks overlap and reorder on a shared pool — DONE
 `shared_executor.hpp`, after step 8 · planned 2026-10-28, reworked 2026-10-30
 
 **The problem.** An owner that holds state, such as a fluxcpp store, counts on its tasks running
@@ -480,9 +480,19 @@ reused below.
 >     `ordered_task` is `{task_type type; task_t task;}` - no `running` flag, as a queue is in the
 >     map exactly while its drain runs; `ordered_queues_mutex_`; `next_queue_id_`;
 >     `queued_in_order_` for `pending()`.
->   - **Recorded, not handled:** an allocation failure inside `add_drain()` can still leave a queue
->     stuck. A drain holds its worker until its queue empties or changes type; handing itself over
->     again after N tasks is the fix, if ever needed.
+>   - **Recorded, not handled:** a drain holds its worker until its queue empties or changes type;
+>     handing itself over again after N tasks is the fix, if ever needed.
+> - **Added while writing 9.3, for robustness (user, 2026-10-30):**
+>   - **`wait()` also asks whether any ordered queue is left.** It reads the workers one by one, so
+>     a hand-over between two reads left each looking idle and `wait()` returned early. Without the
+>     check, `wait_sees_a_queue_being_handed_to_another_worker` failed 4 runs of 5, once with 9 of
+>     64 tasks run; the POC failed `wait_drains_an_ordered_queue` once in about 640 runs.
+>   - **A hand-over no worker can take drops the queue, with the warning,** whether refused or out
+>     of memory, rather than leaving it stuck. Not covered by a test: neither can be forced.
+>   - **A new queue whose first push or drain throws is erased** before the exception reaches the
+>     caller, and **an `on_task_error` that throws is caught** in the drain: either would have left
+>     a queue that `wait()` waits on for ever.
+>   - **Dropped tasks are destroyed outside the lock,** as their captures are the caller's code.
 > - **9.4 · Docs:** `README.md`'s ordered queues section, in the shared executor's; every
 >   function's parameters and return; `tools/make_doc.sh` clean; every file LF.
 > - **9.5 · Checks:** Debug, ASan and TSan green; the ordered cases 50 times under TSan and ASan;

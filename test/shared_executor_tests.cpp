@@ -18,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -1651,4 +1652,343 @@ TEST(shared_executor_tests, a_typed_task_notifies_its_callback) {
   pool.wait();
 
   EXPECT_EQ(notified.load(), 2);
+}
+
+// Ordered queues (FEATURE_PLAN.md, step 9): tasks added to one queue never overlap and finish in
+// the order they were added, whichever worker their type picks.
+
+/**
+ * @brief Two calls to next_queue_id() never return the same id, and none is 0.
+ */
+TEST(shared_executor_tests, every_queue_id_is_new) {
+  executor pool(1);
+  const std::size_t first_queue_id = pool.next_queue_id();
+  const std::size_t second_queue_id = pool.next_queue_id();
+
+  EXPECT_NE(first_queue_id, second_queue_id);
+  EXPECT_NE(first_queue_id, 0u);
+}
+
+/**
+ * @brief One queue's tasks, light and heavy mixed, never run at once, and run and notify in the
+ * order they were added.
+ */
+TEST(shared_executor_tests, an_ordered_queues_tasks_never_overlap_and_run_in_order) {
+  constexpr int count = 50;
+  std::atomic_int inside = {0};
+  std::atomic_bool overlapped = {false};
+  std::mutex order_mutex;
+  std::vector<int> ran;
+  std::vector<int> notified;
+
+  {
+    executor pool(2, 2);
+    pool.start();
+    const std::size_t queue_id = pool.next_queue_id();
+
+    for (int i = 0; i < count; ++i) {
+      const task_type type = i % 2 == 0 ? task_type::light : task_type::heavy;
+      ASSERT_TRUE(pool.add_task(
+          queue_id, type,
+          [&, i] {
+            if (inside.fetch_add(1) != 0) {
+              overlapped = true;
+            }
+            std::this_thread::sleep_for(100us);
+            {
+              std::lock_guard<std::mutex> lock(order_mutex);
+              ran.push_back(i);
+            }
+            inside.fetch_sub(1);
+          },
+          [&, i] {
+            std::lock_guard<std::mutex> lock(order_mutex);
+            notified.push_back(i);
+          }));
+    }
+    pool.wait();
+  }
+
+  std::vector<int> expected(count);
+  for (int i = 0; i < count; ++i) {
+    expected[i] = i;
+  }
+  EXPECT_FALSE(overlapped.load()) << "two of one queue's tasks ran at once";
+  EXPECT_EQ(ran, expected) << "one queue's tasks ran out of order";
+  EXPECT_EQ(notified, expected) << "one queue's callbacks ran out of order";
+}
+
+/**
+ * @brief A queue's next task starts only once the previous task's callback has returned, so what a
+ * callback sends goes out before the next task's.
+ */
+TEST(shared_executor_tests, a_queues_next_task_starts_after_the_previous_callback) {
+  std::atomic_bool callback_returned = {false};
+  std::atomic_bool started_after = {false};
+  std::atomic_int ran = {0};
+  executor pool(1, 1);
+  pool.start();
+  const std::size_t queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(
+      queue_id, task_type::heavy, [] {},
+      [&callback_returned] {
+        std::this_thread::sleep_for(50ms);
+        callback_returned = true;
+      }));
+  ASSERT_TRUE(pool.add_task(
+      queue_id, task_type::light,
+      [&] {
+        started_after = callback_returned.load();
+        ran.fetch_add(1);
+      },
+      ignore_result));
+
+  ASSERT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s));
+  EXPECT_TRUE(started_after.load()) << "the next task started before the callback returned";
+}
+
+/**
+ * @brief A queued task that throws does not notify, but its queue's next task still runs, and what
+ * it threw still reaches the caller.
+ */
+TEST(shared_executor_tests, a_queued_task_that_throws_still_moves_the_queue_on) {
+  std::atomic_int thrown = {0};
+  std::atomic_int ran = {0};
+  executor pool(1);
+  pool.on_task_error = [&thrown](std::exception_ptr) { thrown.fetch_add(1); };
+  pool.start();
+  const std::size_t queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(
+      queue_id, task_type::light, [] { throw std::runtime_error("expected"); }, ignore_result));
+  ASSERT_TRUE(
+      pool.add_task(queue_id, task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
+
+  EXPECT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s))
+      << "the queue stalled behind a task that threw";
+  EXPECT_EQ(thrown.load(), 1);
+}
+
+/**
+ * @brief Two queues' tasks run at once: a queue holds back only its own tasks.
+ */
+TEST(shared_executor_tests, two_ordered_queues_run_in_parallel) {
+  gate busy;
+  gate unused;
+  std::atomic_int ran = {0};
+  executor pool(2);
+  open_on_exit opener{busy, unused};
+  pool.start();
+  const std::size_t first_queue_id = pool.next_queue_id();
+  const std::size_t second_queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(first_queue_id, task_type::light, [&busy] { busy(); }, ignore_result));
+  ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 2s));
+
+  ASSERT_TRUE(pool.add_task(
+      second_queue_id, task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
+  EXPECT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s))
+      << "the second queue waited behind the first";
+}
+
+/**
+ * @brief A queue's light task waits for its own heavy one, while another queue's light task does
+ * not.
+ */
+TEST(shared_executor_tests, a_queues_light_task_waits_only_for_its_own_heavy_one) {
+  gate heavy;
+  gate unused;
+  std::atomic_int own = {0};
+  std::atomic_int other = {0};
+  executor pool(1, 1);
+  open_on_exit opener{heavy, unused};
+  pool.start();
+  const std::size_t queue_id = pool.next_queue_id();
+  const std::size_t other_queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(queue_id, task_type::heavy, [&heavy] { heavy(); }, ignore_result));
+  ASSERT_TRUE(wait_for([&heavy] { return heavy.arrived() == 1; }, 2s));
+
+  ASSERT_TRUE(
+      pool.add_task(queue_id, task_type::light, [&own] { own.fetch_add(1); }, ignore_result));
+  ASSERT_TRUE(pool.add_task(
+      other_queue_id, task_type::light, [&other] { other.fetch_add(1); }, ignore_result));
+
+  EXPECT_TRUE(wait_for([&other] { return other.load() == 1; }, 2s))
+      << "another queue's light task waited for this queue's heavy one";
+  EXPECT_EQ(own.load(), 0) << "the queue's light task overtook its own heavy one";
+
+  heavy.open();
+  EXPECT_TRUE(wait_for([&own] { return own.load() == 1; }, 2s));
+}
+
+/**
+ * @brief The tasks waiting in an ordered queue count as pending.
+ */
+TEST(shared_executor_tests, pending_counts_an_ordered_queue) {
+  gate busy;
+  gate unused;
+  executor pool(1);
+  open_on_exit opener{busy, unused};
+  pool.start();
+  const std::size_t queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(queue_id, task_type::light, [&busy] { busy(); }, ignore_result));
+  ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 2s));
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(pool.add_task(queue_id, task_type::light, [] {}, ignore_result));
+  }
+
+  EXPECT_EQ(pool.pending(), 3u);
+}
+
+/**
+ * @brief wait() runs everything an ordered queue holds: its tasks were accepted before the drain,
+ * so they are not refused as new work is.
+ */
+TEST(shared_executor_tests, wait_drains_an_ordered_queue) {
+  gate busy;
+  gate unused;
+  std::atomic_int ran = {0};
+  executor pool(2);
+  open_on_exit opener{busy, unused};
+  pool.start();
+  const std::size_t queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(queue_id, task_type::light, [&busy] { busy(); }, ignore_result));
+  ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 2s));
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_TRUE(
+        pool.add_task(queue_id, task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
+  }
+
+  std::thread opener_thread([&busy] {
+    std::this_thread::sleep_for(100ms);
+    busy.open();
+  });
+  pool.wait();
+  opener_thread.join();
+
+  EXPECT_EQ(ran.load(), 5) << "wait() returned with the ordered queue not run";
+}
+
+/**
+ * @brief A task for an ordered queue is refused as an untyped one is, by a pool that is not
+ * running, and the refusal leaves the queue free for the next task.
+ */
+TEST(shared_executor_tests, a_refused_task_leaves_its_ordered_queue_free) {
+  std::atomic_int ran = {0};
+  executor pool(1);
+  const std::size_t queue_id = pool.next_queue_id();
+
+  EXPECT_FALSE(pool.add_task(
+      queue_id, task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result))
+      << "a pool not started took a task for an ordered queue";
+
+  pool.start();
+  ASSERT_TRUE(
+      pool.add_task(queue_id, task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
+  EXPECT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s))
+      << "the refused task left its queue looking busy";
+}
+
+/**
+ * @brief Stopping a pool drops what an ordered queue still holds - nothing gave it to a worker yet
+ * - and says how many it dropped.
+ */
+TEST(shared_executor_tests, stop_drops_an_ordered_queue_and_warns) {
+  gate busy;
+  gate unused;
+  std::atomic_int ran = {0};
+
+  testing::internal::CaptureStderr();
+  {
+    executor pool(1);
+    open_on_exit opener{busy, unused};
+    pool.start();
+    const std::size_t queue_id = pool.next_queue_id();
+
+    ASSERT_TRUE(pool.add_task(queue_id, task_type::light, [&busy] { busy(); }, ignore_result));
+    ASSERT_TRUE(wait_for([&busy] { return busy.arrived() == 1; }, 2s));
+    for (int i = 0; i < 3; ++i) {
+      ASSERT_TRUE(
+          pool.add_task(queue_id, task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
+    }
+
+    pool.stop();
+    busy.open();
+  }
+  const std::string reported = testing::internal::GetCapturedStderr();
+
+  EXPECT_EQ(ran.load(), 0) << "a stopped pool ran an ordered queue";
+  EXPECT_NE(reported.find("dropped 3"), std::string::npos) << "the pool printed: " << reported;
+}
+
+/**
+ * @brief A queued task whose callback throws still moves its queue on, and what the callback threw
+ * still reaches the caller.
+ */
+TEST(shared_executor_tests, a_queued_callback_that_throws_still_moves_the_queue_on) {
+  std::atomic_int thrown = {0};
+  std::atomic_int ran = {0};
+  executor pool(1);
+  pool.on_task_error = [&thrown](std::exception_ptr) { thrown.fetch_add(1); };
+  pool.start();
+  const std::size_t queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(
+      queue_id, task_type::light, [] {}, [] { throw std::runtime_error("expected"); }));
+  ASSERT_TRUE(
+      pool.add_task(queue_id, task_type::light, [&ran] { ran.fetch_add(1); }, ignore_result));
+
+  EXPECT_TRUE(wait_for([&ran] { return ran.load() == 1; }, 2s))
+      << "the queue stalled behind a callback that threw";
+  EXPECT_EQ(thrown.load(), 1);
+}
+
+/**
+ * @brief An ordered queue runs on a pool whose action type is not a std::function, across a change
+ * of task type too.
+ */
+TEST(shared_executor_tests, an_ordered_queue_takes_any_action_type) {
+  std::atomic_int ran = {0};
+  std::atomic_int notified = {0};
+  untangle::shared_executor<counting_task> pool(1, 1);
+  pool.start();
+  const std::size_t queue_id = pool.next_queue_id();
+
+  ASSERT_TRUE(pool.add_task(queue_id, task_type::light, counting_task{&ran},
+                            [&notified] { notified.fetch_add(1); }));
+  ASSERT_TRUE(pool.add_task(queue_id, task_type::heavy, counting_task{&ran},
+                            [&notified] { notified.fetch_add(1); }));
+  pool.wait();
+
+  EXPECT_EQ(ran.load(), 2);
+  EXPECT_EQ(notified.load(), 2);
+}
+
+/**
+ * @brief wait() does not return while a queue is between two workers: the workers are read one by
+ * one, so a hand-over can leave each looking idle when it is read. The window is narrow, hence the
+ * long chain of hand-overs.
+ */
+TEST(shared_executor_tests, wait_sees_a_queue_being_handed_to_another_worker) {
+  constexpr int rounds = 2000;
+  constexpr int count = 64;
+  executor pool(1, 1);
+  pool.start();
+
+  for (int round = 0; round < rounds; ++round) {
+    std::atomic_int ran = {0};
+    const std::size_t queue_id = pool.next_queue_id();
+
+    for (int i = 0; i < count; ++i) {
+      const task_type type = i % 2 == 0 ? task_type::heavy : task_type::light;
+      ASSERT_TRUE(pool.add_task(queue_id, type, [&ran] { ran.fetch_add(1); }, ignore_result));
+    }
+    pool.wait();
+
+    ASSERT_EQ(ran.load(), count) << "round " << round << ": wait() returned with the queue not run";
+  }
 }

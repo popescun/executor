@@ -10,7 +10,8 @@ A header-only library of two thread pools, each worker an
 - **`owned_executor.hpp`**, `untangle::owned_executor`: a pool its owner holds alone, such as a
   store that runs its work on a thread of its own.
 - **`shared_executor.hpp`**, `untangle::shared_executor`: a pool many owners share, with light and
-  heavy workers, so a few long tasks cannot hold every worker. See *the shared executor* below.
+  heavy workers, so a few long tasks cannot hold every worker, and ordered queues, so one owner's
+  tasks run one at a time and in order. See *the shared executor* below.
 
 Both take work the same way, and start, stop, wait and report failures the same way. The sections
 below hold for both, and show `owned_executor`.
@@ -170,6 +171,30 @@ worker, as before.
 built with no heavy workers, runs on a light worker, and the pool warns once on stderr that it
 should be built with `(light_count, heavy_count)`. A pool with no light worker is refused, as one
 with no worker is.
+
+### ordered queues
+
+One owner's tasks on a shared pool can run on two workers at once and finish out of order. An owner
+that needs them one at a time, in order, takes a queue id and adds its tasks to that queue:
+
+```c++
+const std::size_t queue = pool.next_queue_id();
+
+pool.add_task(queue, untangle::task_type::heavy, [] { rebuild_index(); }, [] {});
+pool.add_task(queue, untangle::task_type::light, [] { read_limit(); }, [] {});  // after the first
+```
+
+- **One at a time, in order.** A queue's next task starts once the previous one's callback has
+  returned, on a worker of its own type. The order is that of the calls; two threads adding to one
+  queue are not ordered between them.
+- **Queues run in parallel**, with each other and with tasks added without a queue.
+- **An id costs nothing.** A queue exists only while it holds tasks, so an id is never released.
+- **A throw moves the queue on.** What a task or its callback throws goes to `on_task_error`, and
+  the next task runs.
+- **`wait()` runs every queue to its end**, and `pending()` counts what they hold. **`stop()` drops
+  what they hold**, with a warning on stderr naming how many.
+- **A queue holds its worker** until it empties or its next task is of the other type, so tasks
+  given to that worker wait behind it.
 
 ## running, stopping, restarting
 

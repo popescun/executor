@@ -15,16 +15,19 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <print>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -52,6 +55,9 @@ enum class task_type : std::uint8_t { light, heavy };
  *
  * Workers are light or heavy (\ref task_type). A typed task goes to a worker of its type; an
  * untyped one to any worker.
+ *
+ * An owner that needs its tasks one at a time and in order takes a \ref next_queue_id() and adds
+ * them to that ordered queue. Different queues run in parallel.
  *
  * @tparam actionT - The callable the pool runs. One pool runs one signature, arguments and result.
  */
@@ -132,7 +138,7 @@ class shared_executor {
    * thread, and destroys them only then. Both waits are unbounded and report on stderr meanwhile.
    *
    * @remark Nothing is dropped: a worker runs what it was given before it leaves its thread, a pool
-   * stopped earlier included.
+   * stopped earlier included. Only what an ordered queue held when \ref stop() was called is lost.
    *
    * @attention This waits for the pool, not for what its work touched: see \ref wait().
    */
@@ -344,7 +350,76 @@ class shared_executor {
   }
 
   /**
-   * @brief How many tasks are waiting in the workers' queues, not yet taken to run.
+   * @brief Hands out a new ordered queue id. Nothing is allocated: a queue exists only while it has
+   * tasks, so it needs no release.
+   *
+   * @return An id never returned before by this pool, and never 0.
+   */
+  std::size_t next_queue_id() { return next_queue_id_.fetch_add(1, std::memory_order_relaxed); }
+
+  /**
+   * @brief Adds work that must report to the ordered queue \p queue_id.
+   *
+   * Tasks of one queue never overlap, and run and notify in the order added, each on a worker of
+   * its own type: the next starts once the previous one's callback has returned. Added means the
+   * order these calls take the lock, so one thread's order is kept and two threads' are not ordered
+   * between them.
+   *
+   * What a task or its callback throws goes to \ref on_task_error, and the queue moves on.
+   *
+   * @attention A long queue holds its worker until it empties or changes type, and tasks given to
+   * that worker wait behind it.
+   *
+   * @tparam Args - The argument types to bind, of which the last is the callback.
+   * @param queue_id - The queue, from \ref next_queue_id().
+   * @param type - Which workers may run it.
+   * @param task - The task to run, copied into the queue.
+   * @param args - What to bind, followed by the callback, as for the untyped door.
+   * @return true - accepted. It runs and notifies, unless \ref stop() drops it first, which warns.
+   * @return false - refused, as by the untyped door.
+   */
+  template <typename... Args>
+  bool add_task(std::size_t queue_id, task_type type, const actionT& task, Args&&... args) {
+    static_assert(invocable_with_bound<Args...>(),
+                  "executor: the task cannot be called with the arguments given to add_task() "
+                  "before its callback");
+
+    if (!running_ || task_is_empty(task, args...)) {
+      return false;
+    }
+
+    return add_ordered(queue_id, type, untangle::bind_task(task, std::forward<Args>(args)...));
+  }
+
+  /**
+   * @brief Adds work to the ordered queue \p queue_id as the overload above does, moving the task
+   * into the queue rather than copying it. A temporary and a lambda land here.
+   *
+   * @tparam Args - The argument types to bind, of which the last is the callback.
+   * @param queue_id - The queue, from \ref next_queue_id().
+   * @param type - Which workers may run it.
+   * @param task - The task to run, moved into the queue.
+   * @param args - What to bind, followed by the callback, as for the untyped door.
+   * @return true - accepted, as for the overload above.
+   * @return false - refused, as by the untyped door.
+   */
+  template <typename... Args>
+  bool add_task(std::size_t queue_id, task_type type, actionT&& task, Args&&... args) {
+    static_assert(invocable_with_bound<Args...>(),
+                  "executor: the task cannot be called with the arguments given to add_task() "
+                  "before its callback");
+
+    if (!running_ || task_is_empty(task, args...)) {
+      return false;
+    }
+
+    return add_ordered(queue_id, type,
+                       untangle::bind_task(std::move(task), std::forward<Args>(args)...));
+  }
+
+  /**
+   * @brief How many tasks are waiting in the workers' queues and the ordered queues, not yet taken
+   * to run.
    *
    * @remark Advisory: true the moment it is read.
    */
@@ -362,6 +437,7 @@ class shared_executor {
       one->start();
     }
 
+    stopped_ = false;
     running_ = true;
   }
 
@@ -369,8 +445,8 @@ class shared_executor {
    * @brief Stops every worker. What they are already running, they finish.
    *
    * What the workers were given they still run, then leave; anything added afterwards is refused, a
-   * running task included.
-   * \ref start() revives the workers; harmless twice over.
+   * running task included. What an ordered queue still holds is dropped, with a warning naming how
+   * many. \ref start() revives the workers; harmless twice over.
    *
    * @attention It does not wait for the workers to leave their threads - only the destructor does,
    * and that wait is what makes destroying the pool safe.
@@ -379,6 +455,7 @@ class shared_executor {
     // First, so that nothing is accepted for workers that are about to stop. A task already on a
     // worker still runs; one arriving from here is refused.
     running_ = false;
+    stopped_ = true;
 
     // No lock: a worker draining after stop() runs on_finished, which may take mutex_.
     for (auto& one : workers_) {
@@ -538,6 +615,186 @@ class shared_executor {
     return false;
   }
 
+  //! A task waiting in an ordered queue, sealed with its arguments and callback.
+  struct ordered_task {
+    //! Which workers may run it.
+    task_type type;
+    //! The task, ready to run.
+    untangle::task_t task;
+  };
+
+  using ordered_queue_map = std::unordered_map<std::size_t, std::deque<ordered_task>>;
+
+  /**
+   * @brief Pushes a sealed task onto its ordered queue. A new queue gets a drain of the task's
+   * type.
+   *
+   * @param queue_id - The queue.
+   * @param type - Which workers may run it.
+   * @param task - The task, sealed by untangle::bind_task().
+   * @return true - queued.
+   * @return false - the worker refused a new queue's drain, and the queue is gone.
+   */
+  bool add_ordered(std::size_t queue_id, task_type type, untangle::task_t task) {
+    // Before the lock, so a refused task's captures are destroyed after it is released.
+    typename ordered_queue_map::node_type refused;
+    std::lock_guard<std::mutex> lock(ordered_queues_mutex_);
+
+    const auto [found, is_new] = ordered_queues_.try_emplace(queue_id);
+
+    if (!is_new) {
+      found->second.push_back({type, std::move(task)});
+      queued_in_order_.fetch_add(1);
+      return true;
+    }
+
+    bool taken = false;
+    try {
+      found->second.push_back({type, std::move(task)});
+      taken = add_drain(queue_id, type);
+    } catch (...) {
+      // A queue with no drain would look busy to wait() for ever.
+      refused = ordered_queues_.extract(found);
+      throw;
+    }
+
+    if (!taken) {
+      refused = ordered_queues_.extract(found);
+      return false;
+    }
+
+    queued_in_order_.fetch_add(1);
+    return true;
+  }
+
+  /**
+   * @brief Gives a worker of \p type a drain of the queue \p queue_id, and counts it. Called with
+   * the queues' lock held.
+   *
+   * Does not check running_, so \ref wait() runs a queue to its end.
+   *
+   * @param queue_id - The queue to drain.
+   * @param type - Which workers may run the drain, and which of the queue's tasks it runs.
+   * @return true - the worker queued it.
+   * @return false - the worker is stopped and refused it.
+   */
+  bool add_drain(std::size_t queue_id, task_type type) {
+    const std::size_t index = pick_worker(type);
+    given_[index].fetch_add(1, std::memory_order_relaxed);
+
+    if (workers_[index]->add_queued_task([this, queue_id, type, index] {
+          drain(queue_id, type, index);
+          return true;
+        })) {
+      return true;
+    }
+
+    forget_given(index);
+    return false;
+  }
+
+  /**
+   * @brief Runs the queue's tasks in turn, on the worker's thread, while they are of its type.
+   *
+   * An empty queue is erased, and a task of the other type gets a drain of that type. The queue
+   * stays in the map until then, so \ref wait() sees it through a hand-over.
+   *
+   * @param queue_id - The queue to drain.
+   * @param type - Which of the queue's tasks this drain runs.
+   * @param index - The worker it runs on, named if a task throws.
+   */
+  void drain(std::size_t queue_id, task_type type, std::size_t index) {
+    while (true) {
+      // Destroyed after the lock is released: its captures are the caller's code.
+      untangle::task_t task;
+      {
+        std::unique_lock<std::mutex> lock(ordered_queues_mutex_);
+        const auto found = ordered_queues_.find(queue_id);
+        auto& queue = found->second;
+
+        if (stopped_) {
+          drop_queue(lock, found);
+          return;
+        }
+
+        if (queue.empty()) {
+          ordered_queues_.erase(found);
+          return;
+        }
+
+        if (queue.front().type != type) {
+          hand_over(lock, found);
+          return;
+        }
+
+        task = std::move(queue.front().task);
+        queue.pop_front();
+        queued_in_order_.fetch_sub(1);
+      }
+
+      run_ordered(task, index);
+    }
+  }
+
+  /**
+   * @brief Gives the queue's next task's type a drain. If no worker can take one, the queue would
+   * be stuck, so it is dropped instead.
+   *
+   * @param lock - The queues' lock, held.
+   * @param found - The queue.
+   */
+  void hand_over(std::unique_lock<std::mutex>& lock, typename ordered_queue_map::iterator found) {
+    bool taken = false;
+    try {
+      taken = add_drain(found->first, found->second.front().type);
+    } catch (const std::bad_alloc&) {
+      // Falls through to the drop below.
+    }
+
+    if (!taken) {
+      drop_queue(lock, found);
+    }
+  }
+
+  /**
+   * @brief Removes a queue and warns how many tasks it held. Releases the lock, as the tasks'
+   * captures are the caller's code.
+   *
+   * @param lock - The queues' lock, held. Released on return.
+   * @param found - The queue.
+   */
+  void drop_queue(std::unique_lock<std::mutex>& lock, typename ordered_queue_map::iterator found) {
+    const std::size_t queue_id = found->first;
+    const auto dropped = ordered_queues_.extract(found);
+    const std::size_t count = dropped.mapped().size();
+    queued_in_order_.fetch_sub(count);
+    lock.unlock();
+
+    if (count > 0) {
+      std::println(stderr, "warning: executor {}: dropped {} tasks of ordered queue {}", name_,
+                   count, queue_id);
+    }
+  }
+
+  /**
+   * @brief Runs one task of a queue. What it, its callback or the error handler throws stops here,
+   * or the queue would never move on.
+   *
+   * @param task - The task to run.
+   * @param index - The worker it runs on, named in the report.
+   */
+  void run_ordered(const untangle::task_t& task, std::size_t index) {
+    try {
+      task();
+    } catch (...) {
+      try {
+        report_task_error(workers_[index]->name, std::current_exception());
+      } catch (...) {
+        std::println(stderr, "warning: executor {}: on_task_error threw", name_);
+      }
+    }
+  }
+
   /**
    * @brief Whether untangle::bind_task() would build an empty task from these: the action or its
    * callback - the last argument - is empty, so it could never run or notify. Read by reference:
@@ -586,9 +843,9 @@ class shared_executor {
     }
   }
 
-  //! What the workers hold queued, summed.
+  //! What the workers and the ordered queues hold queued, summed.
   std::size_t total_pending() const {
-    std::size_t total = 0;
+    std::size_t total = queued_in_order_.load();
     for (const auto& one : workers_) {
       total += one->pending();
     }
@@ -599,8 +856,20 @@ class shared_executor {
    * @brief Is every worker idle?
    *
    * Asked of the workers rather than tallied here, so it cannot drift from what they are doing.
+   *
+   * @remark The ordered queues first: the workers are read one by one, so a hand-over can slip
+   * between two reads and leave every worker looking idle. A queue stays in the map through it.
+   *
+   * @return true - no ordered queue is left and every worker is idle.
    */
   bool nothing_running() const {
+    {
+      std::lock_guard<std::mutex> lock(ordered_queues_mutex_);
+      if (!ordered_queues_.empty()) {
+        return false;
+      }
+    }
+
     for (const auto& one : workers_) {
       if (one->is_busy()) {
         return false;
@@ -684,6 +953,22 @@ class shared_executor {
 
   //! Whether the pool has warned that a heavy task found no heavy worker. Once is enough.
   std::atomic_bool heavy_fallback_warned_ = {false};
+
+  //! Guards ordered_queues_. Taken after mutex_, never before it.
+  mutable std::mutex ordered_queues_mutex_;
+
+  //! Each ordered queue's waiting tasks. A queue is here exactly while a drain of it is given out.
+  ordered_queue_map ordered_queues_;
+
+  //! The id the next \ref next_queue_id() returns. Starts at 1, so 0 is never one.
+  std::atomic<std::size_t> next_queue_id_ = {1};
+
+  //! How many tasks the ordered queues hold, for \ref pending().
+  std::atomic<std::size_t> queued_in_order_ = {0};
+
+  //! Whether stop() was called since start(). Not running_, which wait() clears too and which must
+  //! still drain.
+  std::atomic_bool stopped_ = {false};
 };
 
 }  // namespace untangle
