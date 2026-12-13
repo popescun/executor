@@ -84,10 +84,10 @@ went, its copy of `cpu_pause()` and its macOS comment with it: since step 31 the
 the hot path, and with its spin off every case had stayed where it was. Three runs against the
 committed code: no case worse, one worker's empty batch delivered in 38-55 µs against 70-112. 54 of
 54 on Debug, ASan and TSan; `doc/refman.pdf` at 31 pages.
-**2026-12-13 — step 42 opened (group 10, the shared pool): `pending()` counts a task twice.** Found
-by the feature plan's step 10.1, which moved the shared pool's cases to the ordered door: a new
-ordered queue's task waiting behind a busy worker is counted once as queued and once as the drain
-that will run it.
+**2026-12-13 — step 42 (group 10, the shared pool) done (`5dd675e`): `pending()` counted a task
+twice.** Found by the feature plan's step 10.1, which moved the shared pool's cases to the ordered
+door: a new ordered queue's task waiting behind a busy worker was counted once as queued and once as
+the drain that will run it. `drains_waiting_` takes the drains back.
 **Tests:** 32 of 32 green on Debug, ASan and TSan, 2026-09-22; clang-format clean;
 doxygen clean, `doc/refman.pdf` at 25 pages (was 19 at the import), rebuilt with
 `tools/make_doc.sh`. **Steps 2 and 4 are closed** (`b68cc97`, `032da65`). The destructor waits on an
@@ -262,7 +262,7 @@ returns something give back — so read those two before deciding what it means 
 | 40 ✅ | 37 | every result wakes the main thread: one post per task - **fixed step 34's regression** | the callback, `bench/qt_pool_vs_this.cpp:155`; fluxcpp's presenters | CONFIRMED (benchmark, main thread held) — (a) fixed `456ac6c`; (b) open for the presenters |
 | 41 ✅ | 38 | `adaptive_mutex` explains itself by macOS, and keeps its own copy of async's `cpu_pause()` | `:36-81` | measured (benchmark, spin off) — fixed `23ce729`: replaced with `std::mutex` |
 | **Group 10 — the shared pool** |
-| 42 | 39 | `pending()` counts an ordered queue's task twice while its drain waits on a busy worker | `shared_executor.hpp:681` (`add_drain`), `:847` (`total_pending`) | CONFIRMED (tests: 50 waiting report 100) — OPEN |
+| 42 ✅ | 39 | `pending()` counts an ordered queue's task twice while its drain waits on a busy worker | `shared_executor.hpp:681` (`add_drain`), `:847` (`total_pending`) | CONFIRMED (tests: 50 waiting report 100) — fixed `5dd675e`: `drains_waiting_` |
 
 ---
 
@@ -2227,7 +2227,7 @@ because it was wrong.
 
 Found after `shared_executor` gained ordered queues (feature plan, step 9, `d0a3861`).
 
-### Step 42 · item 39 — `pending()` counts an ordered queue's task twice while its drain waits on a busy worker — OPEN
+### Step 42 ✅ · item 39 — `pending()` counts an ordered queue's task twice while its drain waits on a busy worker — DONE
 `shared_executor.hpp:681` (`add_drain`), `:847` (`total_pending`) · found 2026-12-13, sites at
 `d0a3861`
 
@@ -2249,3 +2249,10 @@ and fail on Debug, ASan and TSan (100 for 50, 2 for 1).
 > workers' counts this way.
 
 **Order:** before the feature plan's step 10.2, in the same file; one commit of its own.
+
+**Done 2026-12-13 (`5dd675e`).** As proposed, with the order that keeps the subtraction from going below zero: a
+new queue's task is counted before its drain, and a drain before the worker can start it, so every
+waiting drain's queue holds a counted task. A drain refused or thrown on is taken back. Both cases
+green; 104 of 105 on Debug, ASan and TSan, the one left being the feature plan's step 10.1 case
+that waits for 10.2; the ordered cases and these two 50 of 50 under TSan and ASan; `doc/refman.pdf`
+clean.
